@@ -3,6 +3,7 @@
 // Based on the independently validated Phase 3 D3D11/DirectComposition
 // renderer. The worker owns all GPU, MF, COM and HWND resources.
 #include "gpu_overlay_backend.hpp"
+#include "wasapi_audio_renderer.hpp"
 #include <windows.h>
 #include <d3d10.h>
 #include <d3d11.h>
@@ -22,6 +23,7 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <sstream>
 #include <vector>
@@ -351,7 +353,7 @@ public:
 
     hwnd_ = CreateWindowExW(
         extended_style, window_class_,
-        L"Frame Overlay GPU Phase 3 (Ctrl+Shift+F12 to exit)",
+        L"Frame Overlay GPU",
         WS_POPUP, options.window_x, options.window_y,
         static_cast<int>(options.window_width),
         static_cast<int>(options.window_height),
@@ -985,6 +987,11 @@ bool synchronizeGpuWindow(HWND window, const GpuOverlaySettings& settings,
   default: break;
   }
 
+  // Match the CPU overlay: oversized fixed-scale videos must not place
+  // their top/left corner outside the Emacs frame client area.
+  x = std::max<int>(x, origin.x);
+  y = std::max<int>(y, origin.y);
+
   RECT current{};
   if (!GetWindowRect(window, &current))
     return false;
@@ -1014,13 +1021,21 @@ bool GpuOverlayBackend::start(const GpuOverlaySettings& settings) noexcept
 
   if (!IsWindow(settings.anchor) || !IsWindow(settings.owner) ||
       settings.file.empty() || settings.adapter_index < 0 ||
-      settings.alpha < 0 || settings.alpha > 255)
+      settings.alpha < 0 || settings.alpha > 255 ||
+      settings.audio_volume < 0 || settings.audio_volume > 100)
     return false;
 
   quit_.store(false);
   paused_.store(false);
   geometry_dirty_.store(true);
   alpha_.store(settings.alpha);
+  audio_volume_.store(settings.audio_volume);
+  audio_muted_.store(settings.audio_muted);
+  audio_state_.store(0);
+  {
+    std::lock_guard<std::mutex> guard(error_mutex_);
+    audio_error_.clear();
+  }
   state_.store(GpuOverlayState::Starting);
   {
     std::lock_guard<std::mutex> lock(error_mutex_);
@@ -1058,6 +1073,7 @@ void GpuOverlayBackend::shutdown() noexcept
     worker_.join();
   state_.store(GpuOverlayState::Stopped);
   geometry_dirty_.store(false);
+  audio_state_.store(0);
 }
 
 bool GpuOverlayBackend::sync() noexcept
@@ -1074,6 +1090,32 @@ bool GpuOverlayBackend::setOpacity(int alpha) noexcept
     return false;
   alpha_.store(alpha);
   return true;
+}
+
+bool GpuOverlayBackend::setAudioVolume(int volume) noexcept
+{
+  if (volume < 0 || volume > 100 || !worker_.joinable())
+    return false;
+  audio_volume_.store(volume);
+  return true;
+}
+
+bool GpuOverlayBackend::setAudioMuted(bool muted) noexcept
+{
+  if (!worker_.joinable()) return false;
+  audio_muted_.store(muted);
+  return true;
+}
+
+int GpuOverlayBackend::audioState() const noexcept
+{
+  return audio_state_.load();
+}
+
+std::string GpuOverlayBackend::audioLastError() const
+{
+  std::lock_guard<std::mutex> guard(error_mutex_);
+  return audio_error_;
 }
 
 bool GpuOverlayBackend::active() const noexcept
@@ -1243,6 +1285,24 @@ void GpuOverlayBackend::workerMain(GpuOverlaySettings settings) noexcept
     GpuVideoRenderer renderer(device.get(), context.get(),
                              swapchain.get(), window.handle(), 1);
     WorkerClock clock;
+    std::unique_ptr<WasapiAudioRenderer> audio;
+    const auto openAudio = [&] {
+      audio.reset();
+      if (!settings.audio_enabled) return;
+      audio = std::make_unique<WasapiAudioRenderer>(
+          audio_volume_, audio_muted_, quit_, paused_);
+      const bool ready = audio->open(settings.file);
+      audio_state_.store(static_cast<int>(audio->state()));
+      if (!ready)
+      {
+        std::lock_guard<std::mutex> guard(error_mutex_);
+        audio_error_ = audio->lastError();
+        if (!audio_error_.empty())
+          std::cerr << "[audio] playback disabled: " << audio_error_ << "\n";
+      }
+    };
+    openAudio();
+    bool audio_start_requested = false;
     bool visible_sample = false;
     ComPtr<IMFDXGIBuffer> last_buffer;
     if (!paused_.load())
@@ -1252,6 +1312,15 @@ void GpuOverlayBackend::workerMain(GpuOverlaySettings settings) noexcept
     {
       if (!pumpMessages())
         break;
+      if (audio)
+      {
+        audio_state_.store(static_cast<int>(audio->state()));
+        if (audio->state() == WasapiAudioRenderer::State::Error)
+        {
+          std::lock_guard<std::mutex> guard(error_mutex_);
+          audio_error_ = audio->lastError();
+        }
+      }
 
       // These commands are applied only on the worker's window/D3D thread.
       const int requested_alpha = alpha_.load();
@@ -1310,6 +1379,8 @@ void GpuOverlayBackend::workerMain(GpuOverlaySettings settings) noexcept
           check(reader->SetCurrentPosition(GUID_NULL, seek_position),
                 "SetCurrentPosition(loop)");
           clock.reset();
+          openAudio();
+          audio_start_requested = false;
           continue;
         }
         state_.store(GpuOverlayState::Finished);
@@ -1327,7 +1398,29 @@ void GpuOverlayBackend::workerMain(GpuOverlaySettings settings) noexcept
             reinterpret_cast<void**>(dxgi_buffer.put())),
             "IMFDXGIBuffer: hardware output required");
 
-      if (!clock.wait(timestamp, quit_, paused_))
+      if (audio && !audio_start_requested &&
+          audio->state() == WasapiAudioRenderer::State::Ready)
+      {
+        // Gate the sound until the first video sample is available.
+        audio->play();
+        audio_start_requested = true;
+      }
+      // Audio is master when its hardware clock is available. In the
+      // startup gap and for silent content retain the existing video clock.
+      LONGLONG audio_pts = 0;
+      if (audio && audio->mediaTime(audio_pts))
+      {
+        while (timestamp > audio_pts + 10000) // 1ms timing tolerance.
+        {
+          if (quit_.load() || paused_.load() || !pumpMessages()) break;
+          const DWORD wait_ms = static_cast<DWORD>(
+              std::clamp<LONGLONG>((timestamp - audio_pts) / 10000, 1, 10));
+          MsgWaitForMultipleObjectsEx(0, nullptr, wait_ms,
+              QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+          if (!audio->mediaTime(audio_pts)) break;
+        }
+      }
+      else if (!clock.wait(timestamp, quit_, paused_))
         continue;
       if (quit_.load() || paused_.load())
         continue;

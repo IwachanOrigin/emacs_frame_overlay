@@ -1290,6 +1290,12 @@ static emacs_value FvideoPlay(
   const bool use_gpu = nargs >= 11 && getInteger(env, args[10]) != 0;
   const int gpu_adapter = nargs >= 12
     ? static_cast<int>(getInteger(env, args[11])) : 0;
+  const bool audio_enabled = nargs >= 13 && getInteger(env, args[12]) != 0;
+  const int64_t audio_volume = nargs >= 14
+    ? getInteger(env, args[13]) : 100;
+  const bool audio_muted = nargs >= 15 && getInteger(env, args[14]) != 0;
+  if (audio_volume < 0 || audio_volume > 100)
+    return Qnil(env);
 
   if (size_mode == OverlaySizeMode::Fixed &&
       (scale <= 0.0 || !std::isfinite(scale)))
@@ -1321,6 +1327,9 @@ static emacs_value FvideoPlay(
     settings.scale = scale;
     settings.frame_ratio = ratio;
     settings.loop = loop;
+    settings.audio_enabled = audio_enabled;
+    settings.audio_volume = static_cast<int>(audio_volume);
+    settings.audio_muted = audio_muted;
     if (g_overlay && IsWindow(g_overlay))
       ShowWindow(g_overlay, SW_HIDE);
     deleteBitmap();
@@ -1587,8 +1596,53 @@ static emacs_value FgpuSetOpacity(
 {
   (void)nargs;
   (void)data;
-  const auto alpha = static_cast<int>(getInteger(env, args[0]));
-  return g_gpu.setOpacity(alpha) ? Qt(env) : Qnil(env);
+  // Validate before narrowing: direct dynamic-module calls should not
+  // wrap an out-of-range 64-bit value into a seemingly valid opacity.
+  const int64_t alpha_value = getInteger(env, args[0]);
+  if (alpha_value < 0 || alpha_value > 255)
+    return Qnil(env);
+  return g_gpu.setOpacity(static_cast<int>(alpha_value)) ? Qt(env) : Qnil(env);
+}
+
+static emacs_value FgpuSetAudioVolume(
+    emacs_env *env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)data;
+  const int64_t volume = getInteger(env, args[0]);
+  if (volume < 0 || volume > 100) return Qnil(env);
+  return g_gpu.setAudioVolume(static_cast<int>(volume)) ? Qt(env) : Qnil(env);
+}
+
+static emacs_value FgpuSetAudioMuted(
+    emacs_env *env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)data;
+  return g_gpu.setAudioMuted(env->is_not_nil(env, args[0]))
+      ? Qt(env) : Qnil(env);
+}
+
+static emacs_value FgpuAudioStatus(
+    emacs_env *env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+  static const char* states[] = {"off", "starting", "ready", "playing",
+                                 "finished", "no-stream", "error"};
+  const int state = g_gpu.audioState();
+  return env->intern(env, states[(state >= 0 && state < 7) ? state : 6]);
+}
+
+static emacs_value FgpuAudioLastError(
+    emacs_env *env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+  const std::string error = g_gpu.audioLastError();
+  return env->make_string(env, error.c_str(), error.size());
 }
 
 static emacs_value Fhide(
@@ -1689,11 +1743,23 @@ extern "C" int emacs_module_init(struct emacs_runtime *runtime) noexcept
                  "Decode and show the first video frame using Media Foundation."));
 
   BindFunction(env, "frame-overlay-module-video-play",
-               MakeFunction(env, 2, 12, FvideoPlay,
+               MakeFunction(env, 2, 15, FvideoPlay,
                             "Start video decoding on a worker thread."));
   BindFunction(env, "frame-overlay-module-gpu-set-opacity",
                MakeFunction(env, 1, 1, FgpuSetOpacity,
                             "Change GPU video opacity (alpha 0..255)."));
+  BindFunction(env, "frame-overlay-module-gpu-set-volume",
+               MakeFunction(env, 1, 1, FgpuSetAudioVolume,
+                            "Set GPU audio volume (0..100)."));
+  BindFunction(env, "frame-overlay-module-gpu-set-muted",
+               MakeFunction(env, 1, 1, FgpuSetAudioMuted,
+                            "Mute/unmute GPU audio."));
+  BindFunction(env, "frame-overlay-module-gpu-audio-status",
+               MakeFunction(env, 0, 0, FgpuAudioStatus,
+                            "Return GPU audio state."));
+  BindFunction(env, "frame-overlay-module-gpu-audio-last-error",
+               MakeFunction(env, 0, 0, FgpuAudioLastError,
+                            "Return last WASAPI audio error."));
   BindFunction(env, "frame-overlay-module-video-stop",
                MakeFunction(env, 0, 0, FvideoStop,
                             "Stop playback; keep last video image."));

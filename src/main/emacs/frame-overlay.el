@@ -62,9 +62,18 @@
 (declare-function frame-overlay-module-video-play
                   "frame-overlay-module"
                   (hwnd file scale position margin-x margin-y alpha size-mode
-                        frame-ratio loop &optional backend gpu-adapter))
+                        frame-ratio loop &optional backend gpu-adapter
+                        audio-enabled audio-volume audio-muted))
 (declare-function frame-overlay-module-gpu-set-opacity
                   "frame-overlay-module" (alpha))
+(declare-function frame-overlay-module-gpu-set-volume
+                  "frame-overlay-module" (volume))
+(declare-function frame-overlay-module-gpu-set-muted
+                  "frame-overlay-module" (muted))
+(declare-function frame-overlay-module-gpu-audio-status
+                  "frame-overlay-module" ())
+(declare-function frame-overlay-module-gpu-audio-last-error
+                  "frame-overlay-module" ())
 (declare-function frame-overlay-module-video-stop "frame-overlay-module" ())
 (declare-function frame-overlay-module-video-pump "frame-overlay-module" ())
 (declare-function frame-overlay-module-video-status "frame-overlay-module" ())
@@ -247,6 +256,20 @@ The GPU decoder runs in a native worker thread. PNG display always uses WIC."
   "DXGI adapter index used by the GPU video backend (0, 1, ...).
 The adapter numbering depends on the current Windows GPU configuration."
   :type 'natnum)
+
+(defcustom frame-overlay-video-audio-enabled nil
+  "When non-nil, enable MF/WASAPI audio for the GPU video backend.
+CPU video playback remains silent.  No audio stream or no output device
+leaves the GPU video running without sound."
+  :type 'boolean)
+
+(defcustom frame-overlay-video-audio-volume 100
+  "GPU video audio volume in percent (0..100)."
+  :type '(integer 0 100))
+
+(defcustom frame-overlay-video-audio-muted nil
+  "When non-nil, mute the GPU video audio session."
+  :type 'boolean)
 
 (defcustom frame-overlay-video-pump-interval 0.016
   "Seconds between attempts to display a decoded video frame."
@@ -648,6 +671,36 @@ Also cancel video directory playback unless switching between its files."
   (setq frame-overlay-image-alpha alpha)
   t)
 
+(defun frame-overlay-video-set-volume (volume)
+  "Set audio VOLUME 0..100 during GPU playback."
+  (interactive "nGPU video volume (0..100): ")
+  (unless (and (integerp volume) (<= 0 volume 100))
+    (user-error "GPU video volume must be an integer 0..100"))
+  (unless (frame-overlay-module-gpu-set-volume volume)
+    (user-error "No active GPU video overlay"))
+  (setq frame-overlay-video-audio-volume volume)
+  t)
+
+(defun frame-overlay-video-set-muted (muted)
+  "Set GPU audio muted state to MUTED (non-nil means mute)."
+  (interactive (list (not frame-overlay-video-audio-muted)))
+  (unless (frame-overlay-module-gpu-set-muted muted)
+    (user-error "No active GPU video overlay"))
+  (setq frame-overlay-video-audio-muted (not (null muted)))
+  t)
+
+(defun frame-overlay-video-audio-status ()
+  "Return GPU audio status; an error can be inspected with `frame-overlay-video-audio-last-error'."
+  (interactive)
+  (let ((status (frame-overlay-module-gpu-audio-status)))
+    (when (called-interactively-p 'interactive)
+      (message "Frame overlay audio: %s" status))
+    status))
+
+(defun frame-overlay-video-audio-last-error ()
+  "Return the last audio error, or an empty string when none occurred."
+  (frame-overlay-module-gpu-audio-last-error))
+
 (defun frame-overlay-video-status ()
   "Return the native playback state (starting, playing, finished, etc.)."
   (interactive)
@@ -706,7 +759,8 @@ counts only calls that received a new frame, not all Emacs redisplay work."
     stats))
 
 (defun frame-overlay-video-play (file &optional frame)
-  "Play local video FILE on Emacs FRAME without audio."
+  "Play local video FILE on Emacs FRAME.
+GPU playback supports optional WASAPI audio when enabled."
   (interactive "fVideo file: ")
   (frame-overlay--validate-image-options)
   (unless (memq frame-overlay-video-backend '(cpu gpu))
@@ -714,6 +768,9 @@ counts only calls that received a new frame, not all Emacs redisplay work."
   (unless (and (integerp frame-overlay-gpu-adapter)
                (>= frame-overlay-gpu-adapter 0))
     (user-error "frame-overlay-gpu-adapter must be a non-negative integer"))
+  (unless (and (integerp frame-overlay-video-audio-volume)
+               (<= 0 frame-overlay-video-audio-volume 100))
+    (user-error "frame-overlay-video-audio-volume must be an integer 0..100"))
   (when (and (eq frame-overlay-video-backend 'cpu)
              (not (and (numberp frame-overlay-video-pump-interval)
                        (> frame-overlay-video-pump-interval 0))))
@@ -741,7 +798,11 @@ counts only calls that received a new frame, not all Emacs redisplay work."
              (float frame-overlay-frame-ratio)
              (if frame-overlay-video-loop 1 0)
              (if (eq frame-overlay-video-backend 'gpu) 1 0)
-             frame-overlay-gpu-adapter)
+             frame-overlay-gpu-adapter
+             (if (and (eq frame-overlay-video-backend 'gpu)
+                      frame-overlay-video-audio-enabled) 1 0)
+             frame-overlay-video-audio-volume
+             (if frame-overlay-video-audio-muted 1 0))
       (error "Failed to start video playback: %s" file))
 
     (setq frame-overlay--file nil

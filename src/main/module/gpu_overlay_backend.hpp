@@ -30,6 +30,9 @@ struct GpuOverlaySettings
   double scale = 1.0;
   double frame_ratio = 0.35;
   bool loop = false;
+  bool audio_enabled = false;
+  int audio_volume = 100;
+  bool audio_muted = false;
 };
 
 // GPU resources, COM/MF and the HWND belong exclusively to the worker.
@@ -49,6 +52,10 @@ public:
   void shutdown() noexcept;   // Destroy worker window and join thread.
   bool sync() noexcept;       // Request a frame location/size refresh.
   bool setOpacity(int alpha) noexcept;
+  bool setAudioVolume(int volume) noexcept;
+  bool setAudioMuted(bool muted) noexcept;
+  int audioState() const noexcept;
+  std::string audioLastError() const;
   bool active() const noexcept;
   GpuOverlayState state() const noexcept;
   std::string lastError() const;
@@ -62,6 +69,10 @@ private:
   std::atomic<bool> paused_{false};
   std::atomic<bool> geometry_dirty_{false};
   std::atomic<int> alpha_{255};
+  std::atomic<int> audio_volume_{100};
+  std::atomic<bool> audio_muted_{false};
+  std::atomic<int> audio_state_{0};  // See WasapiAudioRenderer::State.
+  std::string audio_error_;
   std::atomic<GpuOverlayState> state_{GpuOverlayState::Stopped};
   mutable std::mutex error_mutex_;
   std::string last_error_;

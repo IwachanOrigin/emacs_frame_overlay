@@ -8,6 +8,7 @@ add_library(
   video_player.cpp
   playback_controller.cpp
   gpu_overlay_backend.cpp
+  wasapi_audio_renderer.cpp
 )
 
 target_compile_features(
