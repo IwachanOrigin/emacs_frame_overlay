@@ -1,4 +1,4 @@
-# Frame Overlay GPU Decode Probe（Phase 1）
+# Frame Overlay GPU Decode Probe
 
 ## 目的
 
@@ -9,7 +9,7 @@ Frame Overlay v0.3.0 の CPU 版は変更せず、Media Foundation + D3D11/DXVA 
 GPUテクスチャをCPUへ読み戻さない。`IMFDXGIBuffer::GetResource()` の成功と
 `DXGI_FORMAT`、解像度、サンプル数を記録する。
 
-## Media Foundation設定（重要）
+## Media Foundation設定
 
 1. DXGIアダプターを選択して `D3D11CreateDevice()`。`D3D11_CREATE_DEVICE_VIDEO_SUPPORT` を指定。
 2. `MFCreateDXGIDeviceManager()` / `ResetDevice()` でそのGPUを関連付ける。
