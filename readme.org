@@ -19,6 +19,7 @@ Media Foundation (CPU/GPU) and WASAPI audio output for the GPU backend.
 
 * Demo
 Image demo:
+
 https://github.com/user-attachments/assets/c9da1669-1183-4221-a437-742647dd4819
 
 Video demo: coming later
@@ -318,7 +319,7 @@ The default value is `0.35`.
 
 **** Description
 #+begin_example
-Specifies the position of the image within the frame.
+Specifies the position of the movie and image within the frame.
 The default value is `bottom-right`.
 Allowed values:
 
