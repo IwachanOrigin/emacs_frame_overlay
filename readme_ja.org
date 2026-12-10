@@ -7,17 +7,24 @@
 [[file:readme.org][ENGLISH]]
 
 このパッケージは、Windowsのネイティブオーバーレイによるクリックスルー機能を利用して、
-Emacsのフレーム上に透明なPNG画像を表示します。
+Emacsのフレーム上に透明なPNG画像や動画を表示します。
 
 オーバーレイされたウィンドウは、Emacsでの通常のマウス操作に影響を与えず、
 背景画像のように使用することができます。
 
 このパッケージは、Windows 11 でのみ動作確認を行っています。
 
-現在、PNG形式の画像ファイルのみサポートしています。
+PNG画像に加え、Media Foundationを使用した動画再生（CPU/GPU）と、
+GPUバックエンドでのWASAPI音声再生に対応しています。
 
 * Demo
+画像デモ:
+
 https://github.com/user-attachments/assets/c9da1669-1183-4221-a437-742647dd4819
+
+動画デモ:
+
+https://github.com/user-attachments/assets/df205117-4211-461c-ba5b-37097d1989b9
 
 * 要件
 ** プラットフォーム
@@ -30,8 +37,10 @@ https://github.com/user-attachments/assets/c9da1669-1183-4221-a437-742647dd4819
 - CMake
 - mingw32-make
 
-** 画像形式
-- PNG
+** 対応メディア
+- 画像: PNG
+- 動画: MP4 / M4V / MOV（実際のデコード可否はWindowsのMedia Foundation対応コーデックによります）
+- 音声: GPU動画バックエンドでのMFデコード＋WASAPI Shared Mode（音声トラックがある場合）
 
 * 使い方
 「use-package」の使用をお勧めします。
@@ -43,7 +52,7 @@ https://github.com/user-attachments/assets/c9da1669-1183-4221-a437-742647dd4819
 #+begin_src emacs-lisp
 (use-package frame-overlay
   :vc (:url "https://github.com/IwachanOrigin/emacs_frame_overlay.git"
-       :rev "v0.2.0"
+       :rev "v0.3.0"
        :lisp-dir "src/main/emacs")
   :demand t
   :config
@@ -55,7 +64,7 @@ https://github.com/user-attachments/assets/c9da1669-1183-4221-a437-742647dd4819
 #+begin_src emacs-lisp
   (use-package frame-overlay
     :vc (:url "https://github.com/IwachanOrigin/emacs_frame_overlay.git"
-         :rev "v0.2.0"
+         :rev "v0.3.0"
          :lisp-dir "src/main/emacs")
     :demand t
 
@@ -65,7 +74,6 @@ https://github.com/user-attachments/assets/c9da1669-1183-4221-a437-742647dd4819
     (frame-overlay-position 'bottom-right)
     (frame-overlay-image-alpha 255)
     (frame-overlay-auto-sync t)
-    (frame-overlay-sync-interval 0.05)
 
     :config
     (frame-overlay-ensure-module)
@@ -76,7 +84,7 @@ Emacs Frameのサイズに合わせて自動リサイズする場合:
 #+begin_src emacs-lisp
   (use-package frame-overlay
     :vc (:url "https://github.com/IwachanOrigin/emacs_frame_overlay.git"
-         :rev "v0.2.0"
+         :rev "v0.3.0"
          :lisp-dir "src/main/emacs")
     :demand t
 
@@ -86,7 +94,6 @@ Emacs Frameのサイズに合わせて自動リサイズする場合:
     (frame-overlay-position 'bottom-right)
     (frame-overlay-image-alpha 255)
     (frame-overlay-auto-sync t)
-    (frame-overlay-sync-interval 0.05)
 
     :config
     (frame-overlay-ensure-module)
@@ -98,7 +105,7 @@ Emacs Frameのサイズに合わせて自動リサイズする場合:
 #+begin_src emacs-lisp
 (use-package frame-overlay
   :vc (:url "https://github.com/IwachanOrigin/emacs_frame_overlay.git"
-       :rev "v0.2.0"
+       :rev "v0.3.0"
        :lisp-dir "src/main/emacs")
   :demand t
 
@@ -107,7 +114,6 @@ Emacs Frameのサイズに合わせて自動リサイズする場合:
   (frame-overlay-position 'bottom-right)
   (frame-overlay-image-alpha 255)
   (frame-overlay-auto-sync t)
-  (frame-overlay-sync-interval 0.05)
 
   (frame-overlay-playlist-interval 5.0)
   (frame-overlay-playlist-loop t)
@@ -122,7 +128,7 @@ Emacs Frameのサイズに合わせて自動リサイズする場合:
 #+begin_src emacs-lisp
 (use-package frame-overlay
   :vc (:url "https://github.com/IwachanOrigin/emacs_frame_overlay.git"
-       :rev "v0.2.0"
+       :rev "v0.3.0"
        :lisp-dir "src/main/emacs")
   :demand t
 
@@ -131,7 +137,6 @@ Emacs Frameのサイズに合わせて自動リサイズする場合:
   (frame-overlay-position 'bottom-right)
   (frame-overlay-image-alpha 255)
   (frame-overlay-auto-sync t)
-  (frame-overlay-sync-interval 0.05)
 
   (frame-overlay-playlist
    (list "C:/images/a.png"
@@ -150,6 +155,45 @@ Emacs Frameのサイズに合わせて自動リサイズする場合:
 =frame-overlay-size-mode= に =fit= を指定し、
 =frame-overlay-frame-ratio= でFrameに対する最大表示割合を設定できます。
 
+** 動画再生（GPU + WASAPI音声）
+上記の =:rev "v0.3.0"= を指定すると、画像・動画・WASAPI音声の各APIを利用できます。
+
+単一の動画ファイルを再生する例:
+#+begin_src emacs-lisp
+(require 'frame-overlay)
+(frame-overlay-ensure-module)
+
+(setq frame-overlay-video-backend 'gpu
+      frame-overlay-gpu-adapter 0
+      frame-overlay-video-audio-enabled t
+      frame-overlay-video-audio-volume 50
+      frame-overlay-size-mode 'fit
+      frame-overlay-frame-ratio 0.35
+      frame-overlay-position 'center
+      frame-overlay-image-alpha 96)
+
+(frame-overlay-video-play "C:/Videos/demo.mp4")
+#+end_src
+
+フォルダ内の動画を名前順に連続再生する例（最終ファイルの次は先頭へ戻る）:
+#+begin_src emacs-lisp
+(setq frame-overlay-video-directory-loop t
+      frame-overlay-video-directory-recursive nil
+      frame-overlay-video-directory-check-interval 0.2)
+
+(frame-overlay-video-play-directory "C:/Videos/playlist/")
+
+;; 手動で次の動画に切り替える
+(frame-overlay-video-directory-next)
+
+;; フォルダ再生を終了する
+(frame-overlay-video-directory-stop)
+#+end_src
+
+GPU動画はネイティブワーカーで描画するため、フレーム表示用のElispタイマーを使用しません。
+フォルダ再生中はEOF検知のための低頻度タイマーのみ使用します。
+音声再生はGPUバックエンドのみ対応し、Windowsの既定の再生デバイスを使用します。
+
 ** NOTE
 ビルドに使用するソフトウェアが、Emacs上から見つかることを確認してください。
 
@@ -166,7 +210,6 @@ Emacs Frameのサイズに合わせて自動リサイズする場合:
   (setq frame-overlay-position 'bottom-right)
   (setq frame-overlay-image-alpha 255)
   (setq frame-overlay-auto-sync t)
-  (setq frame-overlay-sync-interval 0.05)
   (setq frame-overlay-playlist-directory "C:/images/")
   (setq frame-overlay-playlist-interval 5.0)
   (setq frame-overlay-playlist-loop t)
@@ -272,7 +315,7 @@ Frameのサイズが変更された場合も、この割合を基準に表示サ
 
 **** Description
 #+begin_example
-Frame内での画像の表示位置を指定します。
+Frame内での動画・画像の表示位置を指定します。
 デフォルト値は`bottom-right`です。
 指定可能な値:
 
@@ -345,7 +388,7 @@ top-right や bottom-right の場合は右端からの距離になります。
 
 **** Description
 #+begin_example
-画像全体の透明度を指定します。
+オーバーレイ全体の透明度を指定します（PNG画像と動画の初期値）。
 範囲は 0 ～ 255 です。
 
 255 = 透過しない
@@ -383,26 +426,8 @@ frame-overlay-image-alpha
 #+begin_example
 Emacs Frameを移動・リサイズしたときに、Overlayを自動追従させるかを指定します。
 無効時はnilを設定します。
-現在はWin32イベントを直接監視する方式ではなく、Emacsのtimerを使って定期的に位置を更新しています。
+現在はEmacsのフレーム移動・サイズ変更フックを使用して位置を更新しています。
 デフォルト値は`t`です。
-#+end_example
-
-*** frame-overlay-sync-interval
-**** Usage
-#+begin_src emacs-lisp
-  (setq frame-overlay-sync-interval 0.05)
-#+end_src
-
-**** Description
-#+begin_example
-自動追従の更新間隔を秒単位で指定します。
-
-0.05 = 50ms  = 約20回/秒
-0.10 = 100ms = 約10回/秒
-0.25 = 250ms = 約4回/秒
-
-値を小さくすると追従が滑らかになりますが、同期処理の呼び出し回数は増えます。
-デフォルト値は `0.05` です。
 #+end_example
 
 ** Image operations
@@ -564,7 +589,7 @@ Overlay Windowを破棄し、読み込んでいる画像のネイティブリソ
 **** Description
 #+begin_example
 設定されたプレイリストの再生を開始します。
-frame-overlay-auto-sync が非nilの場合は、Frameの自動追従タイマーも開始されます。
+frame-overlay-auto-sync が非nilの場合は、Emacsのフレーム変更フックによる自動追従が有効になります。
 #+end_example
 
 *** frame-overlay-playlist-stop
@@ -662,6 +687,309 @@ DIRECTORY を省略した場合は`frame-overlay-playlist-directory' を使い�
 frame-overlay-playlist-recursive が非nilの場合はサブディレクトリも探索します。
 #+end_example
 
+
+** 動画設定
+*** frame-overlay-video-backend
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-backend 'gpu)
+#+end_src
+
+**** Description
+#+begin_example
+動画再生のバックエンドを cpu（デフォルト）または gpu から選択します。
+GPU版はD3D11とDirectCompositionを使用します。
+CPU版はデコード済みフレームをEmacsタイマーで描画します。
+PNG表示には影響しません。
+#+end_example
+
+*** frame-overlay-gpu-adapter
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-gpu-adapter 0)
+#+end_src
+
+**** Description
+#+begin_example
+GPU再生で利用するDXGIアダプター番号です（デフォルト: 0）。
+番号はWindowsのGPU構成に依存します。
+#+end_example
+
+*** frame-overlay-video-loop
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-loop t)
+#+end_src
+
+**** Description
+#+begin_example
+単一動画をEOFでループ再生するかを指定します（デフォルト: nil）。
+フォルダ再生中は次のファイルに進むため、この設定は一時的に無効化されます。
+#+end_example
+
+*** frame-overlay-video-pump-interval
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-pump-interval 0.016)
+#+end_src
+
+**** Description
+#+begin_example
+CPU動画バックエンドの描画更新間隔（秒）です（デフォルト: 0.016）。
+GPU動画のフレーム描画にはこのタイマーを使用しません。
+#+end_example
+
+** 動画フォルダ再生設定
+*** frame-overlay-video-directory-loop
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-directory-loop t)
+#+end_src
+
+**** Description
+#+begin_example
+ディレクトリ内の最終動画が終了したら先頭から再生します（デフォルト: t）。
+nilなら最後の動画で停止します。
+#+end_example
+
+*** frame-overlay-video-directory-recursive
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-directory-recursive nil)
+#+end_src
+
+**** Description
+#+begin_example
+非nilの場合、サブディレクトリ内の動画も探索します（デフォルト: nil）。
+#+end_example
+
+*** frame-overlay-video-directory-check-interval
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-directory-check-interval 0.2)
+#+end_src
+
+**** Description
+#+begin_example
+フォルダ再生中にEOFを確認する間隔（秒）です（デフォルト: 0.2）。
+再生状態のみを確認し、GPUフレームを描画するタイマーではありません。
+値を大きくすると次の動画への移行が遅れることがあります。
+#+end_example
+
+** GPU音声設定
+*** frame-overlay-video-audio-enabled
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-audio-enabled t)
+#+end_src
+
+**** Description
+#+begin_example
+GPU動画のMFデコード＋WASAPI Shared Mode音声出力を有効化します（デフォルト: nil）。
+CPU版では音声を再生しません。
+音声トラックがない動画は無音で再生を継続します。
+#+end_example
+
+*** frame-overlay-video-audio-volume
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-audio-volume 50)
+#+end_src
+
+**** Description
+#+begin_example
+GPU動画の音声セッションの初期音量を0～100の整数で指定します（デフォルト: 100）。
+再生中の変更には frame-overlay-video-set-volume を使用します。
+#+end_example
+
+*** frame-overlay-video-audio-muted
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-audio-muted nil)
+#+end_src
+
+**** Description
+#+begin_example
+GPU動画の初期ミュート設定です（デフォルト: nil）。
+再生中の変更には frame-overlay-video-set-muted を使用します。
+#+end_example
+
+** 動画操作
+*** frame-overlay-video-show-first-frame
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-show-first-frame "C:/Videos/demo.mp4")
+#+end_src
+
+**** Description
+#+begin_example
+再生を開始せず動画の先頭フレームだけをデコードして表示します。
+プレビュー・診断用です。
+#+end_example
+
+*** frame-overlay-video-play
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-play "C:/Videos/demo.mp4")
+#+end_src
+
+**** Description
+#+begin_example
+選択中のEmacs Frameでローカル動画を再生します。
+省略可能なFRAME引数も指定できます。
+サイズモード、位置、余白、透明度などは画像オーバーレイと共通です。
+#+end_example
+
+*** frame-overlay-video-stop
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-stop)
+#+end_src
+
+**** Description
+#+begin_example
+動画再生を停止し、実行中の動画フォルダ再生も終了します。
+最後に表示したフレームは残ります。
+#+end_example
+
+*** frame-overlay-video-set-opacity
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-set-opacity 64)
+#+end_src
+
+**** Description
+#+begin_example
+再生中のGPU動画の透明度を0～255の整数で変更します。
+再起動は不要で、frame-overlay-image-alpha も更新します。
+GPUオーバーレイが必要です。
+#+end_example
+
+*** frame-overlay-video-status
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-status)
+#+end_src
+
+**** Description
+#+begin_example
+動画の状態（starting / playing / finished / stopped / error）をシンボルで返します。
+対話実行時はメッセージにも表示します。
+#+end_example
+
+*** frame-overlay-video-performance
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-performance)
+#+end_src
+
+**** Description
+#+begin_example
+処理段階ごとの経過時間を (STAGE COUNT AVERAGE-MS MAXIMUM-MS TOTAL-MS) の形式で返します。
+対話実行ではレポートバッファを表示します。
+CPU使用率ではありません。
+#+end_example
+
+*** frame-overlay-video-diagnostics
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-diagnostics)
+#+end_src
+
+**** Description
+#+begin_example
+映像サイズ、フレーム数・欠落数、スレッドCPU時間などをalistで返します。
+対話実行では診断バッファを表示します。
+停止後も値は残り、次の再生開始時にリセットされます。
+#+end_example
+
+** 動画フォルダ再生操作
+*** frame-overlay-video-play-directory
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-play-directory "C:/Videos/playlist/")
+#+end_src
+
+**** Description
+#+begin_example
+フォルダ内の.mp4 / .m4v / .movをパスの辞書順で連続再生します（拡張子の大文字・小文字は区別しません）。
+省略可能なFRAME引数を指定できます。
+ファイル一覧は開始時に確定し、途中で再探索しません。
+拡張子が一致してもコーデックの再生を保証するものではありません。
+GPU音声を有効にすると各動画の音声も再生します。
+#+end_example
+
+*** frame-overlay-video-directory-next
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-directory-next)
+#+end_src
+
+**** Description
+#+begin_example
+実行中の動画フォルダ再生を次のファイルに進めます。
+フォルダループが有効な場合、末尾から先頭に戻ります。
+#+end_example
+
+*** frame-overlay-video-directory-stop
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-directory-stop)
+#+end_src
+
+**** Description
+#+begin_example
+フォルダ連続再生を停止し、最後の動画フレームを表示したままにします。
+#+end_example
+
+** GPU音声操作
+*** frame-overlay-video-set-volume
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-set-volume 30)
+#+end_src
+
+**** Description
+#+begin_example
+再生中のGPU音声セッションの音量を0～100の整数で変更し、frame-overlay-video-audio-volume も更新します。
+GPUオーバーレイが必要です。
+#+end_example
+
+*** frame-overlay-video-set-muted
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-set-muted t)
+#+end_src
+
+**** Description
+#+begin_example
+再生中のGPU音声セッションをミュート（t）／解除（nil）します。
+対話実行時は現在のミュート状態を切り替えます。
+#+end_example
+
+*** frame-overlay-video-audio-status
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-audio-status)
+#+end_src
+
+**** Description
+#+begin_example
+GPU音声の状態（off / starting / ready / playing / finished / no-stream / error）を返します。
+対話実行時はメッセージにも表示します。
+#+end_example
+
+*** frame-overlay-video-audio-last-error
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-audio-last-error)
+#+end_src
+
+**** Description
+#+begin_example
+最後に記録されたWASAPI音声エラー文字列を返します。
+エラーが記録されていない場合は空文字列です。
+#+end_example
 
 ** General / Debugging
 *** frame-overlay-verbose
@@ -825,7 +1153,9 @@ src/
 ├─ _build.sh
 ├─ main/
 │  ├─ module/
-│  │  └─ frame_overlay_module.cpp
+│  │  ├─ frame_overlay_module.cpp
+│  │  ├─ gpu_overlay_backend.cpp
+│  │  └─ wasapi_audio_renderer.cpp
 │  └─ emacs/
 │      └─ frame-overlay.el
 └─ test/
@@ -895,8 +1225,10 @@ Emacsから他のアプリケーションへフォーカスが移動した際に
 
 * 制限事項
 - Windowsネイティブ版Emacsのみ対応。
-- PNG画像のみ対応。
-- オーバーレイの位置は、Emacsのタイマーを使用して同期されます。
+- 動画再生はWindowsのMedia Foundationがデコードできる形式に依存します。
+- 音声再生はGPUバックエンドのみ対応します。
+- GPU動画ではEmacsのフレーム描画タイマーを使用しませんが、フォルダ再生のEOF検知にはタイマーを使用します。
+- オーバーレイの位置はEmacsのフレーム変更フックを使用して同期します。
 - 読み込まれている動的モジュール（DLL）は、その場で安全に再構築することはできません。
 
   すでに読み込まれているモジュールを再構築する前に、Emacsを再起動してください。

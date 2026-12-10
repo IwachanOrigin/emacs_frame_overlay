@@ -6,7 +6,7 @@
 
 [[file:readme_ja.org][日本語]]
 
-This package displays transparent PNG images over an Emacs frame
+This package displays transparent PNG images and video over an Emacs frame
 using a click-through native Windows overlay.
 
 The overlay can be used like a background image without interfering
@@ -14,10 +14,17 @@ with normal mouse operations in Emacs.
 
 This package has currently been tested only on Windows 11.
 
-Only PNG image files are currently supported.
+In addition to PNG images, the package supports video playback through
+Media Foundation (CPU/GPU) and WASAPI audio output for the GPU backend.
 
 * Demo
+Image demo:
+
 https://github.com/user-attachments/assets/c9da1669-1183-4221-a437-742647dd4819
+
+Video demo:
+
+https://github.com/user-attachments/assets/df205117-4211-461c-ba5b-37097d1989b9
 
 * Requirements
 ** Platform
@@ -30,8 +37,10 @@ https://github.com/user-attachments/assets/c9da1669-1183-4221-a437-742647dd4819
 - CMake
 - mingw32-make
 
-** Image format
-- PNG
+** Supported media
+- Images: PNG
+- Videos: MP4 / M4V / MOV (actual codec support depends on Windows Media Foundation)
+- Audio: MF decoding and WASAPI shared-mode output with the GPU video backend (when an audio track is present)
 
 * Installation
 Using use-package is recommended.
@@ -44,7 +53,7 @@ the native source files have been updated.
 #+begin_src emacs-lisp
 (use-package frame-overlay
   :vc (:url "https://github.com/IwachanOrigin/emacs_frame_overlay.git"
-       :rev "v0.2.0"
+       :rev "v0.3.0"
        :lisp-dir "src/main/emacs")
   :demand t
   :config
@@ -56,7 +65,7 @@ Using a fixed scale:
 #+begin_src emacs-lisp
   (use-package frame-overlay
     :vc (:url "https://github.com/IwachanOrigin/emacs_frame_overlay.git"
-         :rev "v0.2.0"
+         :rev "v0.3.0"
          :lisp-dir "src/main/emacs")
     :demand t
 
@@ -66,7 +75,6 @@ Using a fixed scale:
     (frame-overlay-position 'bottom-right)
     (frame-overlay-image-alpha 255)
     (frame-overlay-auto-sync t)
-    (frame-overlay-sync-interval 0.05)
 
     :config
     (frame-overlay-ensure-module)
@@ -77,7 +85,7 @@ Using automatic resizing based on the Emacs Frame size:
 #+begin_src emacs-lisp
   (use-package frame-overlay
     :vc (:url "https://github.com/IwachanOrigin/emacs_frame_overlay.git"
-         :rev "v0.2.0"
+         :rev "v0.3.0"
          :lisp-dir "src/main/emacs")
     :demand t
 
@@ -87,7 +95,6 @@ Using automatic resizing based on the Emacs Frame size:
     (frame-overlay-position 'bottom-right)
     (frame-overlay-image-alpha 255)
     (frame-overlay-auto-sync t)
-    (frame-overlay-sync-interval 0.05)
 
     :config
     (frame-overlay-ensure-module)
@@ -99,7 +106,7 @@ Using a directory:
 #+begin_src emacs-lisp
 (use-package frame-overlay
   :vc (:url "https://github.com/IwachanOrigin/emacs_frame_overlay.git"
-       :rev "v0.2.0"
+       :rev "v0.3.0"
        :lisp-dir "src/main/emacs")
   :demand t
 
@@ -108,7 +115,6 @@ Using a directory:
   (frame-overlay-position 'bottom-right)
   (frame-overlay-image-alpha 255)
   (frame-overlay-auto-sync t)
-  (frame-overlay-sync-interval 0.05)
 
   (frame-overlay-playlist-interval 5.0)
   (frame-overlay-playlist-loop t)
@@ -123,7 +129,7 @@ Using full file paths:
 #+begin_src emacs-lisp
 (use-package frame-overlay
   :vc (:url "https://github.com/IwachanOrigin/emacs_frame_overlay.git"
-       :rev "v0.2.0"
+       :rev "v0.3.0"
        :lisp-dir "src/main/emacs")
   :demand t
 
@@ -132,7 +138,6 @@ Using full file paths:
   (frame-overlay-position 'bottom-right)
   (frame-overlay-image-alpha 255)
   (frame-overlay-auto-sync t)
-  (frame-overlay-sync-interval 0.05)
 
   (frame-overlay-playlist
    (list "C:/images/a.png"
@@ -151,6 +156,45 @@ To automatically resize playlist images according to the Emacs Frame size,
 set =frame-overlay-size-mode= to =fit= and use =frame-overlay-frame-ratio=
 to specify the maximum display size relative to the Frame.
 
+** Video playback (GPU + WASAPI audio)
+The =:rev "v0.3.0"= setting above includes the image, video, and WASAPI audio APIs.
+
+Single video playback:
+#+begin_src emacs-lisp
+(require 'frame-overlay)
+(frame-overlay-ensure-module)
+
+(setq frame-overlay-video-backend 'gpu
+      frame-overlay-gpu-adapter 0
+      frame-overlay-video-audio-enabled t
+      frame-overlay-video-audio-volume 50
+      frame-overlay-size-mode 'fit
+      frame-overlay-frame-ratio 0.35
+      frame-overlay-position 'center
+      frame-overlay-image-alpha 96)
+
+(frame-overlay-video-play "C:/Videos/demo.mp4")
+#+end_src
+
+Play video files in a directory in name order, looping back to the first file:
+#+begin_src emacs-lisp
+(setq frame-overlay-video-directory-loop t
+      frame-overlay-video-directory-recursive nil
+      frame-overlay-video-directory-check-interval 0.2)
+
+(frame-overlay-video-play-directory "C:/Videos/playlist/")
+
+;; Skip to the next video
+(frame-overlay-video-directory-next)
+
+;; Stop directory playback
+(frame-overlay-video-directory-stop)
+#+end_src
+
+GPU video frames are presented by a native worker and do not require an Elisp
+frame-pump timer. Directory playback uses only a low-frequency EOF checker.
+Audio is supported only by the GPU backend, using the default Windows output device.
+
 ** NOTE
 Make sure the required build tools are available in Emacs's PATH.
 
@@ -168,7 +212,6 @@ Make sure the required build tools are available in Emacs's PATH.
   (setq frame-overlay-position 'bottom-right)
   (setq frame-overlay-image-alpha 255)
   (setq frame-overlay-auto-sync t)
-  (setq frame-overlay-sync-interval 0.05)
   (setq frame-overlay-playlist-directory "C:/images/")
   (setq frame-overlay-playlist-interval 5.0)
   (setq frame-overlay-playlist-loop t)
@@ -278,7 +321,7 @@ The default value is `0.35`.
 
 **** Description
 #+begin_example
-Specifies the position of the image within the frame.
+Specifies the position of the movie and image within the frame.
 The default value is `bottom-right`.
 Allowed values:
 
@@ -351,7 +394,7 @@ The default value is `24`.
 
 **** Description
 #+begin_example
-Specifies the overall opacity (alpha) of the image.
+Specifies the overall opacity (alpha) of the overlay (PNG and initial video alpha).
 The range is 0 to 255.
 
 255 = Opaque
@@ -394,29 +437,10 @@ when the frame is moved or resized.
 
 Set this to nil to disable automatic synchronization.
 
-The current implementation uses an Emacs timer to periodically update
-the overlay position rather than monitoring Win32 events directly.
+The current implementation uses Emacs frame movement and size-change hooks
+to update the overlay position.
 
 The default value is t.
-#+end_example
-
-*** frame-overlay-sync-interval
-**** Usage
-#+begin_src emacs-lisp
-  (setq frame-overlay-sync-interval 0.05)
-#+end_src
-
-**** Description
-#+begin_example
-Specifies the update interval for automatic tracking in seconds.
-
-0.05 = 50 ms  = approx. 20 times/second
-0.10 = 100 ms = approx. 10 times/second
-0.25 = 250 ms = approx. 4 times/second
-
-Setting a smaller value results in smoother tracking,
-but increases the number of times the synchronization process is called.
-The default value is `0.05`.
 #+end_example
 
 ** Image operations
@@ -585,7 +609,7 @@ The default value is nil.
 **** Description
 #+begin_example
 Starts playing the specified playlist.
-If `frame-overlay-auto-sync` is non-nil, the frame auto-sync timer also starts.
+When `frame-overlay-auto-sync` is non-nil, frame tracking uses Emacs hooks.
 #+end_example
 
 *** frame-overlay-playlist-stop
@@ -683,6 +707,306 @@ playback immediately.
 
 When frame-overlay-playlist-recursive is non-nil, subdirectories are
 searched recursively.
+#+end_example
+
+** Video configuration
+*** frame-overlay-video-backend
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-backend 'gpu)
+#+end_src
+
+**** Description
+#+begin_example
+Selects the video backend: cpu (default) or gpu. GPU uses D3D11 and
+DirectComposition; the CPU backend uses a decoded-frame presentation timer. PNG
+rendering is independent of this setting.
+#+end_example
+
+*** frame-overlay-gpu-adapter
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-gpu-adapter 0)
+#+end_src
+
+**** Description
+#+begin_example
+DXGI adapter index for GPU playback (default: 0). The available indices depend
+on the Windows GPU configuration.
+#+end_example
+
+*** frame-overlay-video-loop
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-loop t)
+#+end_src
+
+**** Description
+#+begin_example
+Loops a single video at EOF (default: nil). Directory playback overrides this
+setting so that each file can finish and advance.
+#+end_example
+
+*** frame-overlay-video-pump-interval
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-pump-interval 0.016)
+#+end_src
+
+**** Description
+#+begin_example
+CPU video presentation timer interval in seconds (default: 0.016). GPU video
+frames are presented by the native worker, without this timer.
+#+end_example
+
+** Video directory configuration
+*** frame-overlay-video-directory-loop
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-directory-loop t)
+#+end_src
+
+**** Description
+#+begin_example
+When non-nil, repeats the directory list from the first file after the last
+(default: t). When nil, playback stops at the end.
+#+end_example
+
+*** frame-overlay-video-directory-recursive
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-directory-recursive nil)
+#+end_src
+
+**** Description
+#+begin_example
+Includes videos in subdirectories when non-nil (default: nil).
+#+end_example
+
+*** frame-overlay-video-directory-check-interval
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-directory-check-interval 0.2)
+#+end_src
+
+**** Description
+#+begin_example
+Interval in seconds for checking end-of-file during directory playback
+(default: 0.2). This checks playback state only; it is NOT the GPU rendering
+timer. Larger values can delay the next video.
+#+end_example
+
+** GPU audio configuration
+*** frame-overlay-video-audio-enabled
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-audio-enabled t)
+#+end_src
+
+**** Description
+#+begin_example
+Enables MF decoding and WASAPI shared-mode output for GPU video (default: nil).
+CPU playback has no audio. Videos with no audio stream continue to play
+silently.
+#+end_example
+
+*** frame-overlay-video-audio-volume
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-audio-volume 50)
+#+end_src
+
+**** Description
+#+begin_example
+Initial GPU audio session volume, integer 0–100 (default: 100). For changing
+volume during playback, use frame-overlay-video-set-volume.
+#+end_example
+
+*** frame-overlay-video-audio-muted
+**** Usage
+#+begin_src emacs-lisp
+  (setq frame-overlay-video-audio-muted nil)
+#+end_src
+
+**** Description
+#+begin_example
+Initial GPU audio mute setting (default: nil). Use
+frame-overlay-video-set-muted to change it during playback.
+#+end_example
+
+** Video operations
+*** frame-overlay-video-show-first-frame
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-show-first-frame "C:/Videos/demo.mp4")
+#+end_src
+
+**** Description
+#+begin_example
+Decodes and shows the first frame of a video without starting playback.
+Intended for preview/diagnostics.
+#+end_example
+
+*** frame-overlay-video-play
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-play "C:/Videos/demo.mp4")
+#+end_src
+
+**** Description
+#+begin_example
+Starts a local video on the selected Emacs frame. An optional FRAME argument
+may be supplied. Rendering settings such as size mode, position, margins and
+alpha are shared with the image overlay.
+#+end_example
+
+*** frame-overlay-video-stop
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-stop)
+#+end_src
+
+**** Description
+#+begin_example
+Stops video playback and cancels active video directory playback. The last
+displayed frame remains visible.
+#+end_example
+
+*** frame-overlay-video-set-opacity
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-set-opacity 64)
+#+end_src
+
+**** Description
+#+begin_example
+Changes the alpha of an active GPU video (integer 0–255) without restarting.
+Also updates frame-overlay-image-alpha. Requires an active GPU overlay.
+#+end_example
+
+*** frame-overlay-video-status
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-status)
+#+end_src
+
+**** Description
+#+begin_example
+Returns a playback-state symbol: starting, playing, finished, stopped or error.
+Also displays the state when invoked interactively.
+#+end_example
+
+*** frame-overlay-video-performance
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-performance)
+#+end_src
+
+**** Description
+#+begin_example
+Returns elapsed-time measurements per processing stage: (STAGE COUNT AVERAGE-MS
+MAXIMUM-MS TOTAL-MS). Interactive use displays a report buffer. These durations
+are not CPU usage percentages.
+#+end_example
+
+*** frame-overlay-video-diagnostics
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-diagnostics)
+#+end_src
+
+**** Description
+#+begin_example
+Returns an alist with video dimensions, frame counts/loss and thread CPU times.
+Interactive use displays a diagnostics buffer. Measurements remain after stop
+and reset on the next play.
+#+end_example
+
+** Video directory operations
+*** frame-overlay-video-play-directory
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-play-directory "C:/Videos/playlist/")
+#+end_src
+
+**** Description
+#+begin_example
+Plays videos in a directory in lexicographic path order (.mp4, .m4v, .mov;
+case-insensitive). An optional FRAME argument is supported. The file list is
+captured at startup and not rescanned; supported extensions do not guarantee
+codec support. GPU audio, if enabled, follows each file.
+#+end_example
+
+*** frame-overlay-video-directory-next
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-directory-next)
+#+end_src
+
+**** Description
+#+begin_example
+Immediately advances to the next video in the active directory playlist. Wraps
+to the first file when directory looping is enabled.
+#+end_example
+
+*** frame-overlay-video-directory-stop
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-directory-stop)
+#+end_src
+
+**** Description
+#+begin_example
+Stops directory playback and keeps the last video frame visible.
+#+end_example
+
+** GPU audio operations
+*** frame-overlay-video-set-volume
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-set-volume 30)
+#+end_src
+
+**** Description
+#+begin_example
+Changes active GPU audio session volume to an integer from 0 to 100; also
+updates frame-overlay-video-audio-volume. Requires an active GPU overlay.
+#+end_example
+
+*** frame-overlay-video-set-muted
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-set-muted t)
+#+end_src
+
+**** Description
+#+begin_example
+Mutes (t) or unmutes (nil) the active GPU audio session. Called interactively,
+toggles the current mute state.
+#+end_example
+
+*** frame-overlay-video-audio-status
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-audio-status)
+#+end_src
+
+**** Description
+#+begin_example
+Returns the GPU audio state: off, starting, ready, playing, finished, no-stream
+or error. The state is also messaged when invoked interactively.
+#+end_example
+
+*** frame-overlay-video-audio-last-error
+**** Usage
+#+begin_src emacs-lisp
+  (frame-overlay-video-audio-last-error)
+#+end_src
+
+**** Description
+#+begin_example
+Returns the last WASAPI audio error string, or an empty string if no error has
+been recorded.
 #+end_example
 
 ** General / Debugging
@@ -843,7 +1167,9 @@ src/
 ├─ _build.sh
 ├─ main/
 │  ├─ module/
-│  │  └─ frame_overlay_module.cpp
+│  │  ├─ frame_overlay_module.cpp
+│  │  ├─ gpu_overlay_backend.cpp
+│  │  └─ wasapi_audio_renderer.cpp
 │  └─ emacs/
 │      └─ frame-overlay.el
 └─ test/
@@ -914,8 +1240,10 @@ moved from Emacs to another application.
 
 * Limitations
 - Only native Windows builds of Emacs are supported.
-- Only PNG images are currently supported.
-- Overlay positioning is synchronized using an Emacs timer.
+- Video decoding depends on codecs supported by Windows Media Foundation.
+- Audio playback is supported only by the GPU video backend.
+- GPU playback does not use an Emacs frame-pump timer; directory playback uses an EOF-check timer.
+- Overlay position tracking uses Emacs frame-change hooks.
 - A loaded dynamic module DLL cannot be safely overwritten in place.
 
   Restart Emacs before rebuilding a module that has already been loaded.
