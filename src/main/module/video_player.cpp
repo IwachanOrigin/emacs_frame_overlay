@@ -4,6 +4,7 @@
 #define _UNICODE
 
 #include "video_player.hpp"
+#include "video_performance.hpp"
 
 #include <mfapi.h>
 #include <mfidl.h>
@@ -155,6 +156,7 @@ bool copyRgb32ToBgra(
       return false;
     }
     
+    video_performance::ScopedMeasure copy_measure(video_performance::Stage::Rgb32Copy);
     for (UINT y = 0; y < height; ++y)
     {
       const BYTE* src = view.firstRow() + ptrdiff_t(view.pitch()) * y;
@@ -320,6 +322,7 @@ bool VideoPlayer::open(const std::wstring& path) noexcept
 bool VideoPlayer::convertSample(IMFSample* sample, LONGLONG timestamp,
                                 VideoFrame& frame) noexcept
 {
+  video_performance::ScopedMeasure measure(video_performance::Stage::ConvertSample);
   ComPtr<IMFMediaType> actual_type;
   HRESULT hr = reader_->GetCurrentMediaType(
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, actual_type.put());
@@ -354,6 +357,7 @@ bool VideoPlayer::convertSample(IMFSample* sample, LONGLONG timestamp,
   }
 
   decoded.timestamp = timestamp;
+  video_performance::Meter::decodedFrame(width, height);
   frame = std::move(decoded);
   return true;
 }
@@ -376,9 +380,13 @@ VideoReadResult VideoPlayer::readNextFrame(VideoFrame& frame) noexcept
       LONGLONG timestamp = 0;
       ComPtr<IMFSample> sample;
 
-      const HRESULT hr = reader_->ReadSample(
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
-        &stream_index, &flags, &timestamp, sample.put());
+      HRESULT hr = S_OK;
+      {
+        video_performance::ScopedMeasure measure(video_performance::Stage::ReadSample);
+        hr = reader_->ReadSample(
+          MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
+          &stream_index, &flags, &timestamp, sample.put());
+      }
       if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR))
       {
         setError("ReadSample", FAILED(hr) ? hr : E_FAIL);

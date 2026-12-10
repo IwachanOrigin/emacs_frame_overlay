@@ -713,6 +713,40 @@
       (frame-overlay--on-frame-delete 'target)
       (should (= destroy-count 1)))))
 
+;;; Video timing report (no DLL needed)
+
+(ert-deftest frame-overlay-test-video-performance-returns-native-rows ()
+  (let ((expected '((mf-read-sample 10 1.5 3.0 15.0))))
+    (cl-letf (((symbol-function 'frame-overlay-module-video-performance)
+               (lambda () expected)))
+      (should (equal (frame-overlay-video-performance) expected)))))
+
+(ert-deftest frame-overlay-test-video-performance-empty-rows ()
+  (cl-letf (((symbol-function 'frame-overlay-module-video-performance)
+             (lambda () '((pump-tick 0 0.0 0.0 0.0)))))
+    (should (equal (cadar (frame-overlay-video-performance)) 0))))
+
+(ert-deftest frame-overlay-test-video-diagnostics-returns-native-alist ()
+  (let ((expected '((decoded-size 1920 1080)
+                    (presented-size 480 270)
+                    (decoded-frames . 100)
+                    (queued-frames . 100)
+                    (overwritten-frames . 10)
+                    (presented-frames . 90)
+                    (worker-cpu-total-ms . 120.0))))
+    (cl-letf (((symbol-function 'frame-overlay-module-video-diagnostics)
+               (lambda () expected)))
+      (should (equal (frame-overlay-video-diagnostics) expected))
+      (should (= (alist-get 'overwritten-frames
+                            (frame-overlay-video-diagnostics)) 10)))))
+
+(ert-deftest frame-overlay-test-video-diagnostics-no-frames ()
+  (cl-letf (((symbol-function 'frame-overlay-module-video-diagnostics)
+             (lambda () '((decoded-size 0 0)
+                          (presented-size 0 0)
+                          (decoded-frames . 0)))))
+    (should (= (alist-get 'decoded-frames
+                          (frame-overlay-video-diagnostics)) 0))))
+
 (provide 'frame-overlay-test)
 ;;; frame-overlay-test.el ends here
-

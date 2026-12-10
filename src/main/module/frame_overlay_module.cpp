@@ -8,6 +8,8 @@
 #include <wincodec.h>
 #include "video_player.hpp"
 #include "playback_controller.hpp"
+#include "video_performance.hpp"
+#include <array>
 #include <stdint.h>
 #include <limits.h>
 #include <algorithm>
@@ -557,6 +559,7 @@ static bool createBitmapFromSource(
   const SIZE& target_size,
   HBITMAP& output_bitmap)
 {
+  video_performance::ScopedMeasure measure(video_performance::Stage::BitmapBuild);
   output_bitmap = NULL;
 
   if (!source.valid() || target_size.cx <= 0 || target_size.cy <= 0)
@@ -682,11 +685,14 @@ static bool createBitmapFromSource(
     return false;
   }
 
-  hr = copy_source->CopyPixels(
-    nullptr,
-    target_stride,
-    target_buffer_size,
-    static_cast<BYTE*>(bits));
+  {
+    video_performance::ScopedMeasure copy_measure(video_performance::Stage::WicCopyPixels);
+    hr = copy_source->CopyPixels(
+      nullptr,
+      target_stride,
+      target_buffer_size,
+      static_cast<BYTE*>(bits));
+  }
 
   if (FAILED(hr))
   {
@@ -810,16 +816,21 @@ static bool UpdateOverlayBitmap()
   blend.SourceConstantAlpha = g_alpha;
   blend.AlphaFormat = AC_SRC_ALPHA;
 
-  const BOOL updated = UpdateLayeredWindow(
-    g_overlay,
-    screen_dc,
-    &destination,
-    &size,
-    memory_dc,
-    &source,
-    0,
-    &blend,
-    ULW_ALPHA);
+  BOOL updated = FALSE;
+  {
+    video_performance::ScopedMeasure measure(
+      video_performance::Stage::UpdateLayeredWindow);
+    updated = UpdateLayeredWindow(
+      g_overlay,
+      screen_dc,
+      &destination,
+      &size,
+      memory_dc,
+      &source,
+      0,
+      &blend,
+      ULW_ALPHA);
+  }
 
   SelectObject(memory_dc, old_bitmap);
   DeleteDC(memory_dc);
@@ -1006,6 +1017,7 @@ static emacs_value Fshow(
   (void)data;
 
   g_playback.stop(); // Solid mode replaces video playback.
+  video_performance::Meter::stop();
 
   const int64_t anchor_value = getInteger(env, args[0]);
   const int64_t owner_value  = getInteger(env, args[1]);
@@ -1062,6 +1074,7 @@ static emacs_value FshowImageFile(
   (void)data;
 
   g_playback.stop(); // PNG or first-frame preview replaces playback.
+  video_performance::Meter::stop();
 
   const int64_t anchor_value = getInteger(env, args[0]);
   g_anchor = (HWND)(uintptr_t)anchor_value;
@@ -1279,6 +1292,7 @@ static emacs_value FvideoPlay(
     return Qnil(env);
 
   g_playback.stop();
+  video_performance::Meter::stop();
   g_anchor = anchor;
   g_owner = GetAncestor(g_anchor, GA_ROOT);
   if (!IsWindow(g_owner))
@@ -1300,7 +1314,13 @@ static emacs_value FvideoPlay(
   deleteBitmap();
   clearPngSource();
 
-  return g_playback.play(path, loop) ? Qt(env) : Qnil(env);
+  video_performance::Meter::start();
+  if (!g_playback.play(path, loop))
+  {
+    video_performance::Meter::stop();
+    return Qnil(env);
+  }
+  return Qt(env);
 }
 
 static emacs_value FvideoStop(
@@ -1310,6 +1330,7 @@ static emacs_value FvideoStop(
   (void)args;
   (void)data;
   g_playback.stop(); // Keep the last presented bitmap visible.
+  video_performance::Meter::stop();
   return Qt(env);
 }
 
@@ -1322,9 +1343,13 @@ static emacs_value FvideoPump(
   (void)args;
   (void)data;
 
+  video_performance::ScopedMeasure tick_measure(video_performance::Stage::PumpTick);
   VideoFrame frame;
   if (!g_playback.takeLatestFrame(frame))
     return Qnil(env);
+  video_performance::ScopedThreadCpu cpu_measure(
+    video_performance::CpuRole::FramePresentation);
+  video_performance::ScopedMeasure pump_measure(video_performance::Stage::VideoPump);
   if (!IsWindow(g_overlay) || !IsWindow(g_anchor))
     return env->intern(env, "render-error");
 
@@ -1360,6 +1385,8 @@ static emacs_value FvideoPump(
     return env->intern(env, "render-error");
   if (!IsWindowVisible(g_overlay))
     ShowWindow(g_overlay, SW_SHOWNA);
+  video_performance::Meter::presentedFrame(
+    static_cast<UINT>(target_size.cx), static_cast<UINT>(target_size.cy));
   return Qt(env);
 }
 
@@ -1391,6 +1418,107 @@ static emacs_value FvideoLastError(
                           static_cast<ptrdiff_t>(message.size()));
 }
 
+// ((STAGE COUNT AVERAGE-MS MAXIMUM-MS TOTAL-MS) ...).
+// Snapshot is read-only: results remain available after video-stop.
+static emacs_value FvideoPerformance(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+
+  struct RowDefinition
+  {
+    const char* name;
+    video_performance::Stage stage;
+  };
+  constexpr std::array rows = {
+    RowDefinition{"pump-tick", video_performance::Stage::PumpTick},
+    RowDefinition{"video-pump", video_performance::Stage::VideoPump},
+    RowDefinition{"mf-read-sample", video_performance::Stage::ReadSample},
+    RowDefinition{"sample-convert", video_performance::Stage::ConvertSample},
+    RowDefinition{"rgb32-copy", video_performance::Stage::Rgb32Copy},
+    RowDefinition{"bitmap-build", video_performance::Stage::BitmapBuild},
+    RowDefinition{"wic-copy-pixels", video_performance::Stage::WicCopyPixels},
+    RowDefinition{"update-layered-window", video_performance::Stage::UpdateLayeredWindow}
+  };
+
+  std::array<emacs_value, rows.size()> result{};
+  const emacs_value list_function = env->intern(env, "list");
+  for (std::size_t i = 0; i < rows.size(); ++i)
+  {
+    const auto sample = video_performance::Meter::snapshot(rows[i].stage);
+    emacs_value columns[] = {
+      env->intern(env, rows[i].name),
+      env->make_integer(env, static_cast<int64_t>(sample.count)),
+      env->make_float(env, sample.average_ms),
+      env->make_float(env, sample.maximum_ms),
+      env->make_float(env, sample.total_ms)
+    };
+    result[i] = env->funcall(env, list_function, 5, columns);
+  }
+  return env->funcall(env, list_function,
+                      static_cast<ptrdiff_t>(result.size()), result.data());
+}
+
+// ((KEY . VALUE) ...).  Query after video-stop for a stable snapshot.
+static emacs_value FvideoDiagnostics(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+
+  const auto stats = video_performance::Meter::diagnostics();
+  const emacs_value cons_function = env->intern(env, "cons");
+  const emacs_value list_function = env->intern(env, "list");
+
+  const auto integer_pair = [&](const char* name, std::uint64_t value) {
+    emacs_value values[] = {
+      env->intern(env, name), env->make_integer(env, static_cast<int64_t>(value))
+    };
+    return env->funcall(env, cons_function, 2, values);
+  };
+  const auto float_pair = [&](const char* name, double value) {
+    emacs_value values[] = {env->intern(env, name), env->make_float(env, value)};
+    return env->funcall(env, cons_function, 2, values);
+  };
+  const auto size_pair = [&](const char* name, UINT width, UINT height) {
+    emacs_value dims[] = {
+      env->make_integer(env, width), env->make_integer(env, height)
+    };
+    const emacs_value size = env->funcall(env, list_function, 2, dims);
+    emacs_value values[] = {env->intern(env, name), size};
+    return env->funcall(env, cons_function, 2, values);
+  };
+
+  emacs_value rows[] = {
+    size_pair("decoded-size", stats.decoded_width, stats.decoded_height),
+    size_pair("presented-size", stats.presented_width, stats.presented_height),
+    integer_pair("decoded-frames", stats.decoded_frames),
+    integer_pair("queued-frames", stats.queued_frames),
+    integer_pair("overwritten-frames", stats.overwritten_frames),
+    integer_pair("consumed-frames", stats.consumed_frames),
+    integer_pair("discarded-at-stop", stats.discarded_at_stop),
+    integer_pair("presented-frames", stats.presented_frames),
+    integer_pair("worker-cpu-samples", stats.worker_cpu.samples),
+    float_pair("worker-cpu-user-ms", stats.worker_cpu.user_ms),
+    float_pair("worker-cpu-kernel-ms", stats.worker_cpu.kernel_ms),
+    float_pair("worker-cpu-total-ms", stats.worker_cpu.total_ms),
+    integer_pair("presentation-cpu-samples", stats.presentation_cpu.samples),
+    float_pair("presentation-cpu-user-ms", stats.presentation_cpu.user_ms),
+    float_pair("presentation-cpu-kernel-ms", stats.presentation_cpu.kernel_ms),
+    float_pair("presentation-cpu-total-ms", stats.presentation_cpu.total_ms),
+    integer_pair("process-cpu-available", stats.process_cpu_available ? 1 : 0),
+    float_pair("process-cpu-user-ms", stats.process_user_ms),
+    float_pair("process-cpu-kernel-ms", stats.process_kernel_ms),
+    float_pair("process-cpu-total-ms", stats.process_total_ms),
+    float_pair("elapsed-ms", stats.elapsed_ms)
+  };
+  return env->funcall(env, list_function,
+                      static_cast<ptrdiff_t>(std::size(rows)), rows);
+}
+
 static emacs_value Fsync(
   emacs_env *env,
   ptrdiff_t nargs,
@@ -1415,6 +1543,7 @@ static emacs_value Fhide(
   (void)data;
 
   g_playback.stop();
+  video_performance::Meter::stop();
 
   if (g_overlay && IsWindow(g_overlay))
   {
@@ -1436,6 +1565,7 @@ static emacs_value Fdestroy(
   (void)data;
 
   g_playback.stop();
+  video_performance::Meter::stop();
 
   if (g_overlay && IsWindow(g_overlay))
   {
@@ -1511,6 +1641,13 @@ extern "C" int emacs_module_init(struct emacs_runtime *runtime) noexcept
   BindFunction(env, "frame-overlay-module-video-last-error",
                MakeFunction(env, 0, 0, FvideoLastError,
                             "Return the last decode error as a string."));
+  BindFunction(env, "frame-overlay-module-video-performance",
+               MakeFunction(env, 0, 0, FvideoPerformance,
+                            "Return decoded-video timing rows (stage count avg max total ms)."));
+
+  BindFunction(env, "frame-overlay-module-video-diagnostics",
+               MakeFunction(env, 0, 0, FvideoDiagnostics,
+                            "Return video sizes, frame losses and thread CPU time."));
 
   BindFunction(
     env,

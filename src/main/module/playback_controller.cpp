@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "playback_controller.hpp"
+#include "video_performance.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -64,6 +65,8 @@ void PlaybackController::stop()
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (latest_frame_)
+      video_performance::Meter::discardedPendingFrame();
     latest_frame_.reset();
     state_ = PlaybackState::Stopped;
   }
@@ -87,6 +90,8 @@ void PlaybackController::reportError(const std::string& message)
 
 void PlaybackController::playbackLoop(std::wstring path, bool loop)
 {
+  video_performance::ScopedThreadCpu cpu_measure(
+    video_performance::CpuRole::DecodeWorker);
   using Clock = std::chrono::steady_clock;
 
   try
@@ -139,6 +144,7 @@ void PlaybackController::playbackLoop(std::wstring path, bool loop)
             return;
 
           // A one-frame mailbox: no unbounded memory queue if Emacs is busy.
+          video_performance::Meter::queuedFrame(latest_frame_.has_value());
           latest_frame_ = std::move(frame);
           state_ = PlaybackState::Playing;
         }
@@ -173,6 +179,7 @@ bool PlaybackController::takeLatestFrame(VideoFrame& frame)
     return false;
   frame = std::move(*latest_frame_);
   latest_frame_.reset();
+  video_performance::Meter::consumedFrame();
   return true;
 }
 

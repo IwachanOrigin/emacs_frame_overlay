@@ -65,6 +65,8 @@
 (declare-function frame-overlay-module-video-pump "frame-overlay-module" ())
 (declare-function frame-overlay-module-video-status "frame-overlay-module" ())
 (declare-function frame-overlay-module-video-last-error "frame-overlay-module" ())
+(declare-function frame-overlay-module-video-performance "frame-overlay-module" ())
+(declare-function frame-overlay-module-video-diagnostics "frame-overlay-module" ())
 
 (declare-function frame-overlay-module-sync
                   "frame-overlay-module"
@@ -592,6 +594,55 @@ When nil, playlist playback stops after the last image."
     (when (called-interactively-p 'interactive)
       (message "Frame overlay video: %s" status))
     status))
+
+(defun frame-overlay-video-performance ()
+  "Return per-stage elapsed-time statistics from the native video player.
+Each row is (STAGE COUNT AVERAGE-MS MAXIMUM-MS TOTAL-MS).
+Interactively, display a readable report.  Nested stage totals overlap;
+these are wall-clock durations, not CPU usage percentages."
+  (interactive)
+  (let ((rows (frame-overlay-module-video-performance)))
+    (when (called-interactively-p 'interactive)
+      (with-current-buffer (get-buffer-create "*Frame Overlay Performance*")
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert "Frame Overlay video performance (elapsed time, not CPU time)\n")
+          (insert "Nested stages overlap: do not add their totals together.\n\n")
+          (insert (format "%-24s %8s %12s %12s %14s\n"
+                          "Stage" "Count" "Avg ms" "Max ms" "Total ms"))
+          (insert (make-string 76 ?-) "\n")
+          (dolist (row rows)
+            (pcase-let ((`(,stage ,count ,average ,maximum ,total) row))
+              (insert (format "%-24s %8d %12.3f %12.3f %14.2f\n"
+                              stage count average maximum total))))
+          (goto-char (point-min))
+          (special-mode))
+        (display-buffer (current-buffer))))
+    rows))
+
+(defun frame-overlay-video-diagnostics ()
+  "Return video diagnostics: dimensions, frame loss and thread CPU time.
+The result is an alist (KEY . VALUE).  Measurements survive video-stop,
+and are reset by the next video-play.  CPU values are milliseconds.
+Worker CPU excludes Media Foundation's internal threads; presentation CPU
+counts only calls that received a new frame, not all Emacs redisplay work."
+  (interactive)
+  (let ((stats (frame-overlay-module-video-diagnostics)))
+    (when (called-interactively-p 'interactive)
+      (with-current-buffer (get-buffer-create "*Frame Overlay Diagnostics*")
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert "Video diagnostics (last playback)\n\n")
+          (dolist (entry stats)
+            (insert (format "%-28s %s\n" (car entry) (cdr entry))))
+          (insert "\nCPU values: ms, user + kernel.\n")
+          (insert "Worker CPU excludes Media Foundation internal threads.\n")
+          (insert "Process CPU also includes unrelated Emacs activity.\n")
+          (insert "Frame counts: decoded / queued / overwritten / consumed / presented.\n")
+          (goto-char (point-min))
+          (special-mode))
+        (display-buffer (current-buffer))))
+    stats))
 
 (defun frame-overlay-video-play (file &optional frame)
   "Play local video FILE on Emacs FRAME without audio."
