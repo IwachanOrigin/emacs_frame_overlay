@@ -60,7 +60,10 @@
 
 (declare-function frame-overlay-module-video-play
                   "frame-overlay-module"
-                  (hwnd file scale position margin-x margin-y alpha size-mode frame-ratio loop))
+                  (hwnd file scale position margin-x margin-y alpha size-mode
+                        frame-ratio loop &optional backend gpu-adapter))
+(declare-function frame-overlay-module-gpu-set-opacity
+                  "frame-overlay-module" (alpha))
 (declare-function frame-overlay-module-video-stop "frame-overlay-module" ())
 (declare-function frame-overlay-module-video-pump "frame-overlay-module" ())
 (declare-function frame-overlay-module-video-status "frame-overlay-module" ())
@@ -232,6 +235,17 @@ When nil, playlist playback stops after the last image."
 (defcustom frame-overlay-video-loop nil
   "When non-nil, restart the video when it reaches the end."
   :type 'boolean)
+
+(defcustom frame-overlay-video-backend 'cpu
+  "Backend for video playback: CPU (WIC/GDI) or GPU (D3D11/DirectComposition).
+The GPU decoder runs in a native worker thread. PNG display always uses WIC."
+  :type '(choice (const :tag "CPU" cpu)
+                 (const :tag "GPU (D3D11)" gpu)))
+
+(defcustom frame-overlay-gpu-adapter 0
+  "DXGI adapter index used by the GPU video backend (0, 1, ...).
+The adapter numbering depends on the current Windows GPU configuration."
+  :type 'natnum)
 
 (defcustom frame-overlay-video-pump-interval 0.016
   "Seconds between attempts to display a decoded video frame."
@@ -587,6 +601,16 @@ When nil, playlist playback stops after the last image."
     (frame-overlay-module-video-stop))
   t)
 
+(defun frame-overlay-video-set-opacity (alpha)
+  "Set GPU video ALPHA (0 transparent, 255 opaque) without restarting playback."
+  (interactive "nGPU video alpha (0..255): ")
+  (unless (and (integerp alpha) (<= 0 alpha 255))
+    (user-error "GPU video alpha must be an integer between 0 and 255"))
+  (unless (frame-overlay-module-gpu-set-opacity alpha)
+    (user-error "No active GPU video overlay"))
+  (setq frame-overlay-image-alpha alpha)
+  t)
+
 (defun frame-overlay-video-status ()
   "Return the native playback state (starting, playing, finished, etc.)."
   (interactive)
@@ -648,8 +672,14 @@ counts only calls that received a new frame, not all Emacs redisplay work."
   "Play local video FILE on Emacs FRAME without audio."
   (interactive "fVideo file: ")
   (frame-overlay--validate-image-options)
-  (unless (and (numberp frame-overlay-video-pump-interval)
-               (> frame-overlay-video-pump-interval 0))
+  (unless (memq frame-overlay-video-backend '(cpu gpu))
+    (user-error "frame-overlay-video-backend must be cpu or gpu"))
+  (unless (and (integerp frame-overlay-gpu-adapter)
+               (>= frame-overlay-gpu-adapter 0))
+    (user-error "frame-overlay-gpu-adapter must be a non-negative integer"))
+  (when (and (eq frame-overlay-video-backend 'cpu)
+             (not (and (numberp frame-overlay-video-pump-interval)
+                       (> frame-overlay-video-pump-interval 0))))
     (user-error "frame-overlay-video-pump-interval must be positive"))
   (let ((frame (or frame (selected-frame)))
         (file (expand-file-name file)))
@@ -672,15 +702,19 @@ counts only calls that received a new frame, not all Emacs redisplay work."
              frame-overlay-image-alpha
              (frame-overlay--size-mode-code)
              (float frame-overlay-frame-ratio)
-             (if frame-overlay-video-loop 1 0))
+             (if frame-overlay-video-loop 1 0)
+             (if (eq frame-overlay-video-backend 'gpu) 1 0)
+             frame-overlay-gpu-adapter)
       (error "Failed to start video playback: %s" file))
 
     (setq frame-overlay--file nil
           frame-overlay--frame frame)
     (frame-overlay--start-tracking)
-    (setq frame-overlay--video-timer
-          (run-with-timer 0 frame-overlay-video-pump-interval
-                          #'frame-overlay--video-tick))
+    ;; The GPU worker presents frames without an Emacs Lisp timer.
+    (when (eq frame-overlay-video-backend 'cpu)
+      (setq frame-overlay--video-timer
+            (run-with-timer 0 frame-overlay-video-pump-interval
+                            #'frame-overlay--video-tick)))
     (frame-overlay--log "Video playback started: %s" file)
     t))
 

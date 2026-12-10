@@ -9,6 +9,7 @@
 #include "video_player.hpp"
 #include "playback_controller.hpp"
 #include "video_performance.hpp"
+#include "gpu_overlay_backend.hpp"
 #include <array>
 #include <stdint.h>
 #include <limits.h>
@@ -61,6 +62,7 @@ struct PngSource
 
 static PngSource g_png_source;
 static PlaybackController g_playback;
+static GpuOverlayBackend g_gpu;
 
 static const wchar_t *kClassName = L"EmacsFrameOverlayPrototypeV2";
 
@@ -1016,6 +1018,7 @@ static emacs_value Fshow(
   (void)nargs;
   (void)data;
 
+  g_gpu.shutdown();
   g_playback.stop(); // Solid mode replaces video playback.
   video_performance::Meter::stop();
 
@@ -1073,6 +1076,7 @@ static emacs_value FshowImageFile(
 {
   (void)data;
 
+  g_gpu.shutdown();
   g_playback.stop(); // PNG or first-frame preview replaces playback.
   video_performance::Meter::stop();
 
@@ -1283,6 +1287,9 @@ static emacs_value FvideoPlay(
     ? decodeSizeMode(getInteger(env, args[7])) : OverlaySizeMode::Fixed;
   const double ratio = nargs >= 9 ? getFloat(env, args[8]) : 0.35;
   const bool loop = nargs >= 10 && getInteger(env, args[9]) != 0;
+  const bool use_gpu = nargs >= 11 && getInteger(env, args[10]) != 0;
+  const int gpu_adapter = nargs >= 12
+    ? static_cast<int>(getInteger(env, args[11])) : 0;
 
   if (size_mode == OverlaySizeMode::Fixed &&
       (scale <= 0.0 || !std::isfinite(scale)))
@@ -1293,10 +1300,33 @@ static emacs_value FvideoPlay(
 
   g_playback.stop();
   video_performance::Meter::stop();
+  g_gpu.shutdown();
   g_anchor = anchor;
   g_owner = GetAncestor(g_anchor, GA_ROOT);
   if (!IsWindow(g_owner))
     g_owner = g_anchor;
+
+  if (use_gpu)
+  {
+    GpuOverlaySettings settings;
+    settings.anchor = g_anchor;
+    settings.owner = g_owner;
+    settings.file = std::move(path);
+    settings.adapter_index = gpu_adapter;
+    settings.position = static_cast<int>(position);
+    settings.margin_x = margin_x;
+    settings.margin_y = margin_y;
+    settings.alpha = alpha;
+    settings.size_mode = static_cast<int>(size_mode);
+    settings.scale = scale;
+    settings.frame_ratio = ratio;
+    settings.loop = loop;
+    if (g_overlay && IsWindow(g_overlay))
+      ShowWindow(g_overlay, SW_HIDE);
+    deleteBitmap();
+    clearPngSource();
+    return g_gpu.start(settings) ? Qt(env) : Qnil(env);
+  }
 
   if (!ensureOverlayWindow(OverlayMode::Png))
     return Qnil(env);
@@ -1329,7 +1359,10 @@ static emacs_value FvideoStop(
   (void)nargs;
   (void)args;
   (void)data;
-  g_playback.stop(); // Keep the last presented bitmap visible.
+  if (g_gpu.active())
+    g_gpu.stop(); // Keep the last DComp frame alive on the GPU worker.
+  else
+    g_playback.stop(); // Keep the last CPU bitmap visible.
   video_performance::Meter::stop();
   return Qt(env);
 }
@@ -1343,6 +1376,8 @@ static emacs_value FvideoPump(
   (void)args;
   (void)data;
 
+  if (g_gpu.active())
+    return Qnil(env);
   video_performance::ScopedMeasure tick_measure(video_performance::Stage::PumpTick);
   VideoFrame frame;
   if (!g_playback.takeLatestFrame(frame))
@@ -1396,6 +1431,18 @@ static emacs_value FvideoStatus(
   (void)nargs;
   (void)args;
   (void)data;
+  if (g_gpu.active())
+  {
+    switch (g_gpu.state())
+    {
+    case GpuOverlayState::Starting: return env->intern(env, "starting");
+    case GpuOverlayState::Playing: return env->intern(env, "playing");
+    case GpuOverlayState::Finished: return env->intern(env, "finished");
+    case GpuOverlayState::Error: return env->intern(env, "error");
+    case GpuOverlayState::Stopped:
+    default: return env->intern(env, "stopped");
+    }
+  }
   switch (g_playback.state())
   {
   case PlaybackState::Starting:  return env->intern(env, "starting");
@@ -1413,7 +1460,8 @@ static emacs_value FvideoLastError(
   (void)nargs;
   (void)args;
   (void)data;
-  const std::string message = g_playback.lastError();
+  const std::string message = g_gpu.active()
+    ? g_gpu.lastError() : g_playback.lastError();
   return env->make_string(env, message.c_str(),
                           static_cast<ptrdiff_t>(message.size()));
 }
@@ -1529,7 +1577,18 @@ static emacs_value Fsync(
   (void)args;
   (void)data;
 
+  if (g_gpu.active())
+    return g_gpu.sync() ? Qt(env) : Qnil(env);
   return SyncOverlay() ? Qt(env) : Qnil(env);
+}
+
+static emacs_value FgpuSetOpacity(
+  emacs_env *env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)data;
+  const auto alpha = static_cast<int>(getInteger(env, args[0]));
+  return g_gpu.setOpacity(alpha) ? Qt(env) : Qnil(env);
 }
 
 static emacs_value Fhide(
@@ -1542,6 +1601,8 @@ static emacs_value Fhide(
   (void)args;
   (void)data;
 
+  const bool had_gpu = g_gpu.active();
+  g_gpu.shutdown();
   g_playback.stop();
   video_performance::Meter::stop();
 
@@ -1551,7 +1612,7 @@ static emacs_value Fhide(
     return Qt(env);
   }
 
-  return Qnil(env);
+  return had_gpu ? Qt(env) : Qnil(env);
 }
 
 static emacs_value Fdestroy(
@@ -1564,6 +1625,7 @@ static emacs_value Fdestroy(
   (void)args;
   (void)data;
 
+  g_gpu.shutdown();
   g_playback.stop();
   video_performance::Meter::stop();
 
@@ -1627,8 +1689,11 @@ extern "C" int emacs_module_init(struct emacs_runtime *runtime) noexcept
                  "Decode and show the first video frame using Media Foundation."));
 
   BindFunction(env, "frame-overlay-module-video-play",
-               MakeFunction(env, 2, 10, FvideoPlay,
+               MakeFunction(env, 2, 12, FvideoPlay,
                             "Start video decoding on a worker thread."));
+  BindFunction(env, "frame-overlay-module-gpu-set-opacity",
+               MakeFunction(env, 1, 1, FgpuSetOpacity,
+                            "Change GPU video opacity (alpha 0..255)."));
   BindFunction(env, "frame-overlay-module-video-stop",
                MakeFunction(env, 0, 0, FvideoStop,
                             "Stop playback; keep last video image."));

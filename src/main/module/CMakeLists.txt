@@ -7,12 +7,21 @@ add_library(
   frame_overlay_module.cpp
   video_player.cpp
   playback_controller.cpp
+  gpu_overlay_backend.cpp
 )
 
 target_compile_features(
   ${FRAME_OVERLAY_MODULE_TARGET}
   PRIVATE
   cxx_std_20
+)
+
+# D3D11/DirectComposition headers and std::min/max need these definitions.
+target_compile_definitions(
+  ${FRAME_OVERLAY_MODULE_TARGET}
+  PRIVATE
+  NOMINMAX
+  _WIN32_WINNT=0x0A00
 )
 
 target_include_directories(
@@ -31,6 +40,9 @@ target_link_libraries(
   ole32
   uuid
   windowscodecs
+  d3d11
+  dxgi
+  dcomp
   Threads::Threads
   mfplat
   mfreadwrite
