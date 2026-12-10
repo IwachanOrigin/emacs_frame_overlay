@@ -22,7 +22,9 @@ Image demo:
 
 https://github.com/user-attachments/assets/c9da1669-1183-4221-a437-742647dd4819
 
-Video demo: coming later
+Video demo:
+
+https://github.com/user-attachments/assets/df205117-4211-461c-ba5b-37097d1989b9
 
 * Requirements
 ** Platform

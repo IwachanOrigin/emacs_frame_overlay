@@ -19,9 +19,12 @@ GPUバックエンドでのWASAPI音声再生に対応しています。
 
 * Demo
 画像デモ:
+
 https://github.com/user-attachments/assets/c9da1669-1183-4221-a437-742647dd4819
 
-動画デモ: 後日追加予定
+動画デモ:
+
+https://github.com/user-attachments/assets/df205117-4211-461c-ba5b-37097d1989b9
 
 * 要件
 ** プラットフォーム
