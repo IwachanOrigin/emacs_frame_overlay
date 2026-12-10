@@ -25,6 +25,7 @@
 ;; - automatic frame move/resize tracking
 ;; - image playlist playback
 ;; - directory-based playlists
+;; - sequential video directory playback (CPU/GPU)
 ;;
 ;; The native Dynamic Module is built with CMake when necessary.
 ;;
@@ -251,7 +252,28 @@ The adapter numbering depends on the current Windows GPU configuration."
   "Seconds between attempts to display a decoded video frame."
   :type 'number)
 
+(defcustom frame-overlay-video-directory-loop t
+  "When non-nil, repeat the video directory from its first file."
+  :type 'boolean)
+
+(defcustom frame-overlay-video-directory-recursive nil
+  "When non-nil, include videos in subdirectories."
+  :type 'boolean)
+
+(defcustom frame-overlay-video-directory-check-interval 0.2
+  "Seconds between video completion checks during directory playback.
+This timer only detects the end of a file; GPU frames are still rendered
+by the native worker, not by Emacs Lisp."
+  :type 'number)
+
 (defvar frame-overlay--video-timer nil)
+
+(defvar frame-overlay-video-directory--timer nil)
+(defvar frame-overlay-video-directory--files nil)
+(defvar frame-overlay-video-directory--index 0)
+(defvar frame-overlay-video-directory--frame nil)
+(defvar frame-overlay--video-directory-transition nil
+  "Non-nil only while an internal directory playlist transition runs.")
 
 ;; Retained to cancel a timer left by an older, polling-based version.
 (defvar frame-overlay--timer nil)
@@ -581,7 +603,10 @@ The adapter numbering depends on the current Windows GPU configuration."
         (when (eq result 'render-error)
           (error "Failed to render video frame"))
         (pcase (frame-overlay-module-video-status)
-          ('finished (frame-overlay-video-stop))
+          ('finished
+           ;; Directory playback advances from its own completion checker.
+           (unless frame-overlay-video-directory--files
+             (frame-overlay-video-stop)))
           ('error
            (let ((details (frame-overlay-module-video-last-error)))
              (frame-overlay-video-stop)
@@ -590,9 +615,21 @@ The adapter numbering depends on the current Windows GPU configuration."
      (frame-overlay-video-stop)
      (message "Frame overlay video stopped: %s" (error-message-string err)))))
 
+(defun frame-overlay-video-directory--cancel ()
+  "Cancel directory playback without stopping the native video."
+  (when (timerp frame-overlay-video-directory--timer)
+    (cancel-timer frame-overlay-video-directory--timer))
+  (setq frame-overlay-video-directory--timer nil
+        frame-overlay-video-directory--files nil
+        frame-overlay-video-directory--index 0
+        frame-overlay-video-directory--frame nil))
+
 (defun frame-overlay-video-stop ()
-  "Stop video playback but leave the last video image visible."
+  "Stop video playback but leave the last video image visible.
+Also cancel video directory playback unless switching between its files."
   (interactive)
+  (unless frame-overlay--video-directory-transition
+    (frame-overlay-video-directory--cancel))
   (when (timerp frame-overlay--video-timer)
     (cancel-timer frame-overlay--video-timer))
   (setq frame-overlay--video-timer nil)
@@ -717,6 +754,105 @@ counts only calls that received a new frame, not all Emacs redisplay work."
                             #'frame-overlay--video-tick)))
     (frame-overlay--log "Video playback started: %s" file)
     t))
+
+(defun frame-overlay--directory-video-files (directory &optional recursive)
+  "Return video files in DIRECTORY in lexical path order.
+When RECURSIVE is non-nil, include subdirectories.  Supported filename
+extensions are .mp4, .m4v and .mov (case insensitive).  A recognized
+extension does not guarantee the installed decoder supports its codec."
+  (let* ((directory (file-name-as-directory (expand-file-name directory)))
+         (regexp "\\.\\(?:[Mm][Pp]4\\|[Mm]4[Vv]\\|[Mm][Oo][Vv]\\)\\'"))
+    (unless (file-directory-p directory)
+      (user-error "Video directory does not exist: %s" directory))
+    (sort (seq-filter #'file-regular-p
+                      (if recursive
+                          (directory-files-recursively directory regexp)
+                        (directory-files directory t regexp)))
+          #'string-lessp)))
+
+(defun frame-overlay-video-directory--play-index (index)
+  "Start the video at INDEX without cancelling directory playback."
+  (let ((file (nth index frame-overlay-video-directory--files))
+        (frame-overlay--video-directory-transition t)
+        ;; A single file must end so the next one can start, even when
+        ;; the normal video playback setting requests looping.
+        (frame-overlay-video-loop nil))
+    (frame-overlay-video-play file frame-overlay-video-directory--frame)
+    (setq frame-overlay-video-directory--index index)
+    (frame-overlay--log "Video directory: %d/%d %s"
+                        (1+ index)
+                        (length frame-overlay-video-directory--files)
+                        file)
+    t))
+
+(defun frame-overlay-video-directory-next ()
+  "Play the next video in the active directory playlist.
+After the last file, wrap if `frame-overlay-video-directory-loop' is non-nil;
+otherwise stop and retain the last displayed frame."
+  (interactive)
+  (unless frame-overlay-video-directory--files
+    (user-error "No active video directory playback"))
+  (let ((next (1+ frame-overlay-video-directory--index)))
+    (cond ((< next (length frame-overlay-video-directory--files))
+           (frame-overlay-video-directory--play-index next))
+          (frame-overlay-video-directory-loop
+           (frame-overlay-video-directory--play-index 0))
+          (t (frame-overlay-video-stop)))))
+
+(defun frame-overlay-video-directory--tick ()
+  "Advance directory playback when the native player finishes a file."
+  (when frame-overlay-video-directory--files
+    (condition-case err
+        (pcase (frame-overlay-module-video-status)
+          ('finished (frame-overlay-video-directory-next))
+          ('stopped
+           (frame-overlay-video-stop)
+           (message "Frame overlay video directory stopped unexpectedly"))
+          ('error
+           (let ((details (frame-overlay-module-video-last-error)))
+             (frame-overlay-video-stop)
+             (message "Frame overlay video directory stopped: %s" details))))
+      (error
+       (frame-overlay-video-stop)
+       (message "Frame overlay video directory stopped: %s"
+                (error-message-string err))))))
+
+(defun frame-overlay-video-play-directory (directory &optional frame)
+  "Play local videos in DIRECTORY sequentially on Emacs FRAME.
+The file list is captured at start, sorted by filename/path, and contains
+.mp4, .m4v, and .mov files.  Files are not rescanned while playing.
+Individual videos play once regardless of `frame-overlay-video-loop'.
+`frame-overlay-video-directory-loop' controls whether the list repeats.
+GPU mode uses a low-frequency completion checker, not a frame pump timer."
+  (interactive "DVideo directory: ")
+  (unless (and (numberp frame-overlay-video-directory-check-interval)
+               (> frame-overlay-video-directory-check-interval 0))
+    (user-error "frame-overlay-video-directory-check-interval must be positive"))
+  (let ((files (frame-overlay--directory-video-files
+                directory frame-overlay-video-directory-recursive)))
+    (unless files
+      (user-error "No MP4/M4V/MOV videos found in: %s" directory))
+    ;; Do not stop the current playback if DIRECTORY was invalid/empty.
+    (frame-overlay-video-stop)
+    (setq frame-overlay-video-directory--files files
+          frame-overlay-video-directory--frame (or frame (selected-frame))
+          frame-overlay-video-directory--index 0)
+    (condition-case err
+        (progn
+          (frame-overlay-video-directory--play-index 0)
+          (setq frame-overlay-video-directory--timer
+                (run-with-timer frame-overlay-video-directory-check-interval
+                                frame-overlay-video-directory-check-interval
+                                #'frame-overlay-video-directory--tick))
+          t)
+      (error
+       (frame-overlay-video-stop)
+       (signal (car err) (cdr err))))))
+
+(defun frame-overlay-video-directory-stop ()
+  "Stop sequential video directory playback, keeping the last frame."
+  (interactive)
+  (frame-overlay-video-stop))
 
 (defun frame-overlay-playlist--stop-timer ()
   "Stop the playlist timer if it is running."
