@@ -5,6 +5,10 @@ add_library(
   ${FRAME_OVERLAY_MODULE_TARGET}
   MODULE
   frame_overlay_module.cpp
+  video_player.cpp
+  playback_controller.cpp
+  gpu_overlay_backend.cpp
+  wasapi_audio_renderer.cpp
 )
 
 target_compile_features(
@@ -13,11 +17,21 @@ target_compile_features(
   cxx_std_20
 )
 
+# D3D11/DirectComposition headers and std::min/max need these definitions.
+target_compile_definitions(
+  ${FRAME_OVERLAY_MODULE_TARGET}
+  PRIVATE
+  NOMINMAX
+  _WIN32_WINNT=0x0A00
+)
+
 target_include_directories(
   ${FRAME_OVERLAY_MODULE_TARGET}
   PRIVATE
   "${EMACS_INCLUDE_DIR}"
 )
+
+find_package(Threads REQUIRED)
 
 target_link_libraries(
   ${FRAME_OVERLAY_MODULE_TARGET}
@@ -27,6 +41,14 @@ target_link_libraries(
   ole32
   uuid
   windowscodecs
+  d3d11
+  dxgi
+  dcomp
+  Threads::Threads
+  mfplat
+  mfreadwrite
+  mfuuid
+  evr
 )
 
 if(MINGW)

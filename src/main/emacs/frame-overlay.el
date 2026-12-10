@@ -25,6 +25,7 @@
 ;; - automatic frame move/resize tracking
 ;; - image playlist playback
 ;; - directory-based playlists
+;; - sequential video directory playback (CPU/GPU)
 ;;
 ;; The native Dynamic Module is built with CMake when necessary.
 ;;
@@ -52,6 +53,33 @@
                   "frame-overlay-module"
                   (hwnd file &optional scale position margin-x margin-y alpha
                         size-mode frame-ratio))
+
+(declare-function frame-overlay-module-video-first-frame
+                  "frame-overlay-module"
+                  (hwnd file &optional scale position margin-x margin-y alpha
+                        size-mode frame-ratio))
+
+(declare-function frame-overlay-module-video-play
+                  "frame-overlay-module"
+                  (hwnd file scale position margin-x margin-y alpha size-mode
+                        frame-ratio loop &optional backend gpu-adapter
+                        audio-enabled audio-volume audio-muted))
+(declare-function frame-overlay-module-gpu-set-opacity
+                  "frame-overlay-module" (alpha))
+(declare-function frame-overlay-module-gpu-set-volume
+                  "frame-overlay-module" (volume))
+(declare-function frame-overlay-module-gpu-set-muted
+                  "frame-overlay-module" (muted))
+(declare-function frame-overlay-module-gpu-audio-status
+                  "frame-overlay-module" ())
+(declare-function frame-overlay-module-gpu-audio-last-error
+                  "frame-overlay-module" ())
+(declare-function frame-overlay-module-video-stop "frame-overlay-module" ())
+(declare-function frame-overlay-module-video-pump "frame-overlay-module" ())
+(declare-function frame-overlay-module-video-status "frame-overlay-module" ())
+(declare-function frame-overlay-module-video-last-error "frame-overlay-module" ())
+(declare-function frame-overlay-module-video-performance "frame-overlay-module" ())
+(declare-function frame-overlay-module-video-diagnostics "frame-overlay-module" ())
 
 (declare-function frame-overlay-module-sync
                   "frame-overlay-module"
@@ -174,12 +202,12 @@ The value must be greater than 0 and no greater than 1.0."
   :type 'integer)
 
 (defcustom frame-overlay-auto-sync t
-  "When non-nil, periodically synchronize the overlay with its Emacs frame."
+  "When non-nil, synchronize the overlay when its Emacs frame changes."
   :type 'boolean)
 
 (defcustom frame-overlay-sync-interval 0.05
-  "Seconds between frame-position synchronization calls.
-This is only used when `frame-overlay-auto-sync' is non-nil."
+  "Obsolete polling interval, retained for compatibility.
+Frame tracking uses Emacs hooks and does not use this interval."
   :type 'number)
 
 (defcustom frame-overlay-playlist nil
@@ -214,6 +242,63 @@ When nil, playlist playback stops after the last image."
   "非nilなら、プレイリスト用PNG探索をサブディレクトリまで再帰的に行う。"
   :type 'boolean)
 
+(defcustom frame-overlay-video-loop nil
+  "When non-nil, restart the video when it reaches the end."
+  :type 'boolean)
+
+(defcustom frame-overlay-video-backend 'cpu
+  "Backend for video playback: CPU (WIC/GDI) or GPU (D3D11/DirectComposition).
+The GPU decoder runs in a native worker thread. PNG display always uses WIC."
+  :type '(choice (const :tag "CPU" cpu)
+                 (const :tag "GPU (D3D11)" gpu)))
+
+(defcustom frame-overlay-gpu-adapter 0
+  "DXGI adapter index used by the GPU video backend (0, 1, ...).
+The adapter numbering depends on the current Windows GPU configuration."
+  :type 'natnum)
+
+(defcustom frame-overlay-video-audio-enabled nil
+  "When non-nil, enable MF/WASAPI audio for the GPU video backend.
+CPU video playback remains silent.  No audio stream or no output device
+leaves the GPU video running without sound."
+  :type 'boolean)
+
+(defcustom frame-overlay-video-audio-volume 100
+  "GPU video audio volume in percent (0..100)."
+  :type '(integer 0 100))
+
+(defcustom frame-overlay-video-audio-muted nil
+  "When non-nil, mute the GPU video audio session."
+  :type 'boolean)
+
+(defcustom frame-overlay-video-pump-interval 0.016
+  "Seconds between attempts to display a decoded video frame."
+  :type 'number)
+
+(defcustom frame-overlay-video-directory-loop t
+  "When non-nil, repeat the video directory from its first file."
+  :type 'boolean)
+
+(defcustom frame-overlay-video-directory-recursive nil
+  "When non-nil, include videos in subdirectories."
+  :type 'boolean)
+
+(defcustom frame-overlay-video-directory-check-interval 0.2
+  "Seconds between video completion checks during directory playback.
+This timer only detects the end of a file; GPU frames are still rendered
+by the native worker, not by Emacs Lisp."
+  :type 'number)
+
+(defvar frame-overlay--video-timer nil)
+
+(defvar frame-overlay-video-directory--timer nil)
+(defvar frame-overlay-video-directory--files nil)
+(defvar frame-overlay-video-directory--index 0)
+(defvar frame-overlay-video-directory--frame nil)
+(defvar frame-overlay--video-directory-transition nil
+  "Non-nil only while an internal directory playlist transition runs.")
+
+;; Retained to cancel a timer left by an older, polling-based version.
 (defvar frame-overlay--timer nil)
 (defvar frame-overlay--file nil)
 (defvar frame-overlay--frame nil)
@@ -508,26 +593,327 @@ When nil, playlist playback stops after the last image."
                (> frame-overlay-playlist-interval 0))
     (user-error "frame-overlay-playlist-interval must be greater than zero")))
 
-(defun frame-overlay--stop-timer ()
-  "Stop the synchronization timer if it is running."
+(defun frame-overlay--on-frame-change (frame)
+  "Synchronize the overlay when the tracked Emacs FRAME changes."
+  (when (and frame-overlay-auto-sync
+             (eq frame frame-overlay--frame)
+             (frame-live-p frame))
+    (frame-overlay-module-sync)))
+
+(defun frame-overlay--stop-tracking ()
+  "Unregister the frame hooks and cancel any legacy polling timer."
+  (remove-hook 'move-frame-functions #'frame-overlay--on-frame-change)
+  (remove-hook 'window-size-change-functions #'frame-overlay--on-frame-change)
   (when (timerp frame-overlay--timer)
-    (cancel-timer frame-overlay--timer)
-    (setq frame-overlay--timer nil)))
+    (cancel-timer frame-overlay--timer))
+  (setq frame-overlay--timer nil))
 
-(defun frame-overlay--start-timer ()
-  "Restart the synchronization timer according to current settings."
-  (frame-overlay--stop-timer)
-
+(defun frame-overlay--start-tracking ()
+  "Watch frame movement and size changes using Emacs hooks."
+  (frame-overlay--stop-tracking)
   (when frame-overlay-auto-sync
-    (unless (and (numberp frame-overlay-sync-interval)
-                 (> frame-overlay-sync-interval 0))
-      (user-error "frame-overlay-sync-interval must be greater than zero"))
+    (add-hook 'move-frame-functions #'frame-overlay--on-frame-change)
+    (add-hook 'window-size-change-functions #'frame-overlay--on-frame-change)))
 
-    (setq frame-overlay--timer
-          (run-with-timer
-           0
-           frame-overlay-sync-interval
-           #'frame-overlay-module-sync))))
+;; Old internal names are retained for configurations that call them.
+(defalias 'frame-overlay--start-timer #'frame-overlay--start-tracking)
+(defalias 'frame-overlay--stop-timer #'frame-overlay--stop-tracking)
+
+(defun frame-overlay--video-tick ()
+  "Display the newest decoded frame on the Emacs thread."
+  (condition-case err
+      (let ((result (frame-overlay-module-video-pump)))
+        (when (eq result 'render-error)
+          (error "Failed to render video frame"))
+        (pcase (frame-overlay-module-video-status)
+          ('finished
+           ;; Directory playback advances from its own completion checker.
+           (unless frame-overlay-video-directory--files
+             (frame-overlay-video-stop)))
+          ('error
+           (let ((details (frame-overlay-module-video-last-error)))
+             (frame-overlay-video-stop)
+             (message "Frame overlay video error: %s" details)))))
+    (error
+     (frame-overlay-video-stop)
+     (message "Frame overlay video stopped: %s" (error-message-string err)))))
+
+(defun frame-overlay-video-directory--cancel ()
+  "Cancel directory playback without stopping the native video."
+  (when (timerp frame-overlay-video-directory--timer)
+    (cancel-timer frame-overlay-video-directory--timer))
+  (setq frame-overlay-video-directory--timer nil
+        frame-overlay-video-directory--files nil
+        frame-overlay-video-directory--index 0
+        frame-overlay-video-directory--frame nil))
+
+(defun frame-overlay-video-stop ()
+  "Stop video playback but leave the last video image visible.
+Also cancel video directory playback unless switching between its files."
+  (interactive)
+  (unless frame-overlay--video-directory-transition
+    (frame-overlay-video-directory--cancel))
+  (when (timerp frame-overlay--video-timer)
+    (cancel-timer frame-overlay--video-timer))
+  (setq frame-overlay--video-timer nil)
+  ;; ERT tests and older modules may not provide this entry point yet.
+  (when (fboundp 'frame-overlay-module-video-stop)
+    (frame-overlay-module-video-stop))
+  t)
+
+(defun frame-overlay-video-set-opacity (alpha)
+  "Set GPU video ALPHA (0 transparent, 255 opaque) without restarting playback."
+  (interactive "nGPU video alpha (0..255): ")
+  (unless (and (integerp alpha) (<= 0 alpha 255))
+    (user-error "GPU video alpha must be an integer between 0 and 255"))
+  (unless (frame-overlay-module-gpu-set-opacity alpha)
+    (user-error "No active GPU video overlay"))
+  (setq frame-overlay-image-alpha alpha)
+  t)
+
+(defun frame-overlay-video-set-volume (volume)
+  "Set audio VOLUME 0..100 during GPU playback."
+  (interactive "nGPU video volume (0..100): ")
+  (unless (and (integerp volume) (<= 0 volume 100))
+    (user-error "GPU video volume must be an integer 0..100"))
+  (unless (frame-overlay-module-gpu-set-volume volume)
+    (user-error "No active GPU video overlay"))
+  (setq frame-overlay-video-audio-volume volume)
+  t)
+
+(defun frame-overlay-video-set-muted (muted)
+  "Set GPU audio muted state to MUTED (non-nil means mute)."
+  (interactive (list (not frame-overlay-video-audio-muted)))
+  (unless (frame-overlay-module-gpu-set-muted muted)
+    (user-error "No active GPU video overlay"))
+  (setq frame-overlay-video-audio-muted (not (null muted)))
+  t)
+
+(defun frame-overlay-video-audio-status ()
+  "Return GPU audio status; an error can be inspected with `frame-overlay-video-audio-last-error'."
+  (interactive)
+  (let ((status (frame-overlay-module-gpu-audio-status)))
+    (when (called-interactively-p 'interactive)
+      (message "Frame overlay audio: %s" status))
+    status))
+
+(defun frame-overlay-video-audio-last-error ()
+  "Return the last audio error, or an empty string when none occurred."
+  (frame-overlay-module-gpu-audio-last-error))
+
+(defun frame-overlay-video-status ()
+  "Return the native playback state (starting, playing, finished, etc.)."
+  (interactive)
+  (let ((status (frame-overlay-module-video-status)))
+    (when (called-interactively-p 'interactive)
+      (message "Frame overlay video: %s" status))
+    status))
+
+(defun frame-overlay-video-performance ()
+  "Return per-stage elapsed-time statistics from the native video player.
+Each row is (STAGE COUNT AVERAGE-MS MAXIMUM-MS TOTAL-MS).
+Interactively, display a readable report.  Nested stage totals overlap;
+these are wall-clock durations, not CPU usage percentages."
+  (interactive)
+  (let ((rows (frame-overlay-module-video-performance)))
+    (when (called-interactively-p 'interactive)
+      (with-current-buffer (get-buffer-create "*Frame Overlay Performance*")
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert "Frame Overlay video performance (elapsed time, not CPU time)\n")
+          (insert "Nested stages overlap: do not add their totals together.\n\n")
+          (insert (format "%-24s %8s %12s %12s %14s\n"
+                          "Stage" "Count" "Avg ms" "Max ms" "Total ms"))
+          (insert (make-string 76 ?-) "\n")
+          (dolist (row rows)
+            (pcase-let ((`(,stage ,count ,average ,maximum ,total) row))
+              (insert (format "%-24s %8d %12.3f %12.3f %14.2f\n"
+                              stage count average maximum total))))
+          (goto-char (point-min))
+          (special-mode))
+        (display-buffer (current-buffer))))
+    rows))
+
+(defun frame-overlay-video-diagnostics ()
+  "Return video diagnostics: dimensions, frame loss and thread CPU time.
+The result is an alist (KEY . VALUE).  Measurements survive video-stop,
+and are reset by the next video-play.  CPU values are milliseconds.
+Worker CPU excludes Media Foundation's internal threads; presentation CPU
+counts only calls that received a new frame, not all Emacs redisplay work."
+  (interactive)
+  (let ((stats (frame-overlay-module-video-diagnostics)))
+    (when (called-interactively-p 'interactive)
+      (with-current-buffer (get-buffer-create "*Frame Overlay Diagnostics*")
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert "Video diagnostics (last playback)\n\n")
+          (dolist (entry stats)
+            (insert (format "%-28s %s\n" (car entry) (cdr entry))))
+          (insert "\nCPU values: ms, user + kernel.\n")
+          (insert "Worker CPU excludes Media Foundation internal threads.\n")
+          (insert "Process CPU also includes unrelated Emacs activity.\n")
+          (insert "Frame counts: decoded / queued / overwritten / consumed / presented.\n")
+          (goto-char (point-min))
+          (special-mode))
+        (display-buffer (current-buffer))))
+    stats))
+
+(defun frame-overlay-video-play (file &optional frame)
+  "Play local video FILE on Emacs FRAME.
+GPU playback supports optional WASAPI audio when enabled."
+  (interactive "fVideo file: ")
+  (frame-overlay--validate-image-options)
+  (unless (memq frame-overlay-video-backend '(cpu gpu))
+    (user-error "frame-overlay-video-backend must be cpu or gpu"))
+  (unless (and (integerp frame-overlay-gpu-adapter)
+               (>= frame-overlay-gpu-adapter 0))
+    (user-error "frame-overlay-gpu-adapter must be a non-negative integer"))
+  (unless (and (integerp frame-overlay-video-audio-volume)
+               (<= 0 frame-overlay-video-audio-volume 100))
+    (user-error "frame-overlay-video-audio-volume must be an integer 0..100"))
+  (when (and (eq frame-overlay-video-backend 'cpu)
+             (not (and (numberp frame-overlay-video-pump-interval)
+                       (> frame-overlay-video-pump-interval 0))))
+    (user-error "frame-overlay-video-pump-interval must be positive"))
+  (let ((frame (or frame (selected-frame)))
+        (file (expand-file-name file)))
+    (unless (eq (window-system frame) 'w32)
+      (user-error "Video playback supports native Windows Emacs only"))
+    (unless (file-readable-p file)
+      (user-error "Video file is not readable: %s" file))
+
+    ;; Exactly one source (PNG playlist, image, or video) owns the overlay.
+    (frame-overlay-playlist--stop-timer)
+    (frame-overlay-video-stop)
+
+    (unless (frame-overlay-module-video-play
+             (frame-overlay--native-id frame 'window-id)
+             file
+             (float frame-overlay-scale)
+             (frame-overlay--position-code)
+             frame-overlay-margin-x
+             frame-overlay-margin-y
+             frame-overlay-image-alpha
+             (frame-overlay--size-mode-code)
+             (float frame-overlay-frame-ratio)
+             (if frame-overlay-video-loop 1 0)
+             (if (eq frame-overlay-video-backend 'gpu) 1 0)
+             frame-overlay-gpu-adapter
+             (if (and (eq frame-overlay-video-backend 'gpu)
+                      frame-overlay-video-audio-enabled) 1 0)
+             frame-overlay-video-audio-volume
+             (if frame-overlay-video-audio-muted 1 0))
+      (error "Failed to start video playback: %s" file))
+
+    (setq frame-overlay--file nil
+          frame-overlay--frame frame)
+    (frame-overlay--start-tracking)
+    ;; The GPU worker presents frames without an Emacs Lisp timer.
+    (when (eq frame-overlay-video-backend 'cpu)
+      (setq frame-overlay--video-timer
+            (run-with-timer 0 frame-overlay-video-pump-interval
+                            #'frame-overlay--video-tick)))
+    (frame-overlay--log "Video playback started: %s" file)
+    t))
+
+(defun frame-overlay--directory-video-files (directory &optional recursive)
+  "Return video files in DIRECTORY in lexical path order.
+When RECURSIVE is non-nil, include subdirectories.  Supported filename
+extensions are .mp4, .m4v and .mov (case insensitive).  A recognized
+extension does not guarantee the installed decoder supports its codec."
+  (let* ((directory (file-name-as-directory (expand-file-name directory)))
+         (regexp "\\.\\(?:[Mm][Pp]4\\|[Mm]4[Vv]\\|[Mm][Oo][Vv]\\)\\'"))
+    (unless (file-directory-p directory)
+      (user-error "Video directory does not exist: %s" directory))
+    (sort (seq-filter #'file-regular-p
+                      (if recursive
+                          (directory-files-recursively directory regexp)
+                        (directory-files directory t regexp)))
+          #'string-lessp)))
+
+(defun frame-overlay-video-directory--play-index (index)
+  "Start the video at INDEX without cancelling directory playback."
+  (let ((file (nth index frame-overlay-video-directory--files))
+        (frame-overlay--video-directory-transition t)
+        ;; A single file must end so the next one can start, even when
+        ;; the normal video playback setting requests looping.
+        (frame-overlay-video-loop nil))
+    (frame-overlay-video-play file frame-overlay-video-directory--frame)
+    (setq frame-overlay-video-directory--index index)
+    (frame-overlay--log "Video directory: %d/%d %s"
+                        (1+ index)
+                        (length frame-overlay-video-directory--files)
+                        file)
+    t))
+
+(defun frame-overlay-video-directory-next ()
+  "Play the next video in the active directory playlist.
+After the last file, wrap if `frame-overlay-video-directory-loop' is non-nil;
+otherwise stop and retain the last displayed frame."
+  (interactive)
+  (unless frame-overlay-video-directory--files
+    (user-error "No active video directory playback"))
+  (let ((next (1+ frame-overlay-video-directory--index)))
+    (cond ((< next (length frame-overlay-video-directory--files))
+           (frame-overlay-video-directory--play-index next))
+          (frame-overlay-video-directory-loop
+           (frame-overlay-video-directory--play-index 0))
+          (t (frame-overlay-video-stop)))))
+
+(defun frame-overlay-video-directory--tick ()
+  "Advance directory playback when the native player finishes a file."
+  (when frame-overlay-video-directory--files
+    (condition-case err
+        (pcase (frame-overlay-module-video-status)
+          ('finished (frame-overlay-video-directory-next))
+          ('stopped
+           (frame-overlay-video-stop)
+           (message "Frame overlay video directory stopped unexpectedly"))
+          ('error
+           (let ((details (frame-overlay-module-video-last-error)))
+             (frame-overlay-video-stop)
+             (message "Frame overlay video directory stopped: %s" details))))
+      (error
+       (frame-overlay-video-stop)
+       (message "Frame overlay video directory stopped: %s"
+                (error-message-string err))))))
+
+(defun frame-overlay-video-play-directory (directory &optional frame)
+  "Play local videos in DIRECTORY sequentially on Emacs FRAME.
+The file list is captured at start, sorted by filename/path, and contains
+.mp4, .m4v, and .mov files.  Files are not rescanned while playing.
+Individual videos play once regardless of `frame-overlay-video-loop'.
+`frame-overlay-video-directory-loop' controls whether the list repeats.
+GPU mode uses a low-frequency completion checker, not a frame pump timer."
+  (interactive "DVideo directory: ")
+  (unless (and (numberp frame-overlay-video-directory-check-interval)
+               (> frame-overlay-video-directory-check-interval 0))
+    (user-error "frame-overlay-video-directory-check-interval must be positive"))
+  (let ((files (frame-overlay--directory-video-files
+                directory frame-overlay-video-directory-recursive)))
+    (unless files
+      (user-error "No MP4/M4V/MOV videos found in: %s" directory))
+    ;; Do not stop the current playback if DIRECTORY was invalid/empty.
+    (frame-overlay-video-stop)
+    (setq frame-overlay-video-directory--files files
+          frame-overlay-video-directory--frame (or frame (selected-frame))
+          frame-overlay-video-directory--index 0)
+    (condition-case err
+        (progn
+          (frame-overlay-video-directory--play-index 0)
+          (setq frame-overlay-video-directory--timer
+                (run-with-timer frame-overlay-video-directory-check-interval
+                                frame-overlay-video-directory-check-interval
+                                #'frame-overlay-video-directory--tick))
+          t)
+      (error
+       (frame-overlay-video-stop)
+       (signal (car err) (cdr err))))))
+
+(defun frame-overlay-video-directory-stop ()
+  "Stop sequential video directory playback, keeping the last frame."
+  (interactive)
+  (frame-overlay-video-stop))
 
 (defun frame-overlay-playlist--stop-timer ()
   "Stop the playlist timer if it is running."
@@ -553,6 +939,7 @@ When nil, playlist playback stops after the last image."
   "Show the solid-color prototype overlay for FRAME."
   (interactive)
   (frame-overlay-playlist--stop-timer)
+  (frame-overlay-video-stop)
 
   (let ((frame (or frame (selected-frame))))
     (unless (eq (window-system frame) 'w32)
@@ -569,7 +956,7 @@ When nil, playlist playback stops after the last image."
 
       (setq frame-overlay--file nil
             frame-overlay--frame frame)
-      (frame-overlay--start-timer)
+      (frame-overlay--start-tracking)
       (frame-overlay--log "Frame overlay shown: hwnd=%s" anchor)
 
       t)))
@@ -578,6 +965,7 @@ When nil, playlist playback stops after the last image."
   "Internal implementation for showing PNG FILE on FRAME.
 Unlike `frame-overlay-show-file', this function does not stop playlist playback."
   (frame-overlay--validate-image-options)
+  (frame-overlay-video-stop)
 
   (let* ((frame (or frame (selected-frame)))
          (file (expand-file-name file)))
@@ -602,7 +990,7 @@ Unlike `frame-overlay-show-file', this function does not stop playlist playback.
 
       (setq frame-overlay--file file
             frame-overlay--frame frame)
-      (frame-overlay--start-timer)
+      (frame-overlay--start-tracking)
       (frame-overlay--log
        "PNG overlay shown: %s (size-mode %s, scale %.3g, frame-ratio %.3g, %s)"
        file frame-overlay-size-mode frame-overlay-scale
@@ -618,6 +1006,40 @@ playlist playback.  The overlay image itself remains visible."
   (interactive "fPNG file: ")
   (frame-overlay-playlist--stop-timer)
   (frame-overlay--show-file file frame))
+
+(defun frame-overlay-video-show-first-frame (file &optional frame)
+  "Display the first decoded video frame from FILE on Emacs FRAME.
+This diagnostic v0.3.0 API displays one frame only; it does not play video."
+  (interactive "fVideo file: ")
+  (frame-overlay--validate-image-options)
+  (frame-overlay-video-stop)
+
+  (let ((frame (or frame (selected-frame)))
+        (file (expand-file-name file)))
+    (unless (eq (window-system frame) 'w32)
+      (user-error "Video preview supports native Windows Emacs only"))
+    (unless (file-readable-p file)
+      (user-error "Video file is not readable: %s" file))
+
+    (unless (frame-overlay-module-video-first-frame
+             (frame-overlay--native-id frame 'window-id)
+             file
+             (float frame-overlay-scale)
+             (frame-overlay--position-code)
+             frame-overlay-margin-x
+             frame-overlay-margin-y
+             frame-overlay-image-alpha
+             (frame-overlay--size-mode-code)
+             (float frame-overlay-frame-ratio))
+      (error "Failed to decode/display first video frame: %s" file))
+
+    (frame-overlay-playlist--stop-timer)
+    ;; The current image no longer comes from a PNG file.
+    (setq frame-overlay--file nil
+          frame-overlay--frame frame)
+    (frame-overlay--start-tracking)
+    (frame-overlay--log "Video first frame displayed: %s" file)
+    t))
 
 (defun frame-overlay-refresh ()
   "Reload the current PNG using the latest `frame-overlay' settings.
@@ -774,8 +1196,9 @@ Frame-position synchronization continues according to
   "Hide the overlay and stop synchronization."
   (interactive)
   (frame-overlay-playlist--stop-timer)
-  (frame-overlay--stop-timer)
-  
+  (frame-overlay--stop-tracking)
+  (frame-overlay-video-stop)
+
   (unless (frame-overlay-module-hide)
     (error "Failed to hide frame overlay"))
   
@@ -788,7 +1211,8 @@ The current image and frame are forgotten.
 The configured playlist itself is not modified."
   (interactive)
   (frame-overlay-playlist--stop-timer)
-  (frame-overlay--stop-timer)
+  (frame-overlay--stop-tracking)
+  (frame-overlay-video-stop)
 
   (unless (frame-overlay-module-destroy)
     (error "Failed to destroy frame overlay"))
@@ -851,6 +1275,22 @@ DIRECTORY を省略した場合は`frame-overlay-playlist-directory' を使う�
   (setq frame-overlay-playlist-directory directory)
   (frame-overlay-playlist-load-directory directory)
   (frame-overlay-playlist-start reset))
+
+(defun frame-overlay--shutdown ()
+  "Release native hooks and worker resources before Emacs exits."
+  (frame-overlay-playlist--stop-timer)
+  (frame-overlay--stop-tracking)
+  (frame-overlay-video-stop)
+  (when (fboundp 'frame-overlay-module-destroy)
+    (frame-overlay-module-destroy)))
+
+(defun frame-overlay--on-frame-delete (frame)
+  "Release the overlay if its owning Emacs FRAME is deleted."
+  (when (eq frame frame-overlay--frame)
+    (frame-overlay-destroy)))
+
+(add-hook 'delete-frame-functions #'frame-overlay--on-frame-delete)
+(add-hook 'kill-emacs-hook #'frame-overlay--shutdown)
 
 (provide 'frame-overlay)
 ;;; frame-overlay.el ends here

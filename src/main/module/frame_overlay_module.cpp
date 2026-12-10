@@ -6,6 +6,11 @@
 
 #include <windows.h>
 #include <wincodec.h>
+#include "video_player.hpp"
+#include "playback_controller.hpp"
+#include "video_performance.hpp"
+#include "gpu_overlay_backend.hpp"
+#include <array>
 #include <stdint.h>
 #include <limits.h>
 #include <algorithm>
@@ -56,6 +61,8 @@ struct PngSource
 };
 
 static PngSource g_png_source;
+static PlaybackController g_playback;
+static GpuOverlayBackend g_gpu;
 
 static const wchar_t *kClassName = L"EmacsFrameOverlayPrototypeV2";
 
@@ -554,6 +561,7 @@ static bool createBitmapFromSource(
   const SIZE& target_size,
   HBITMAP& output_bitmap)
 {
+  video_performance::ScopedMeasure measure(video_performance::Stage::BitmapBuild);
   output_bitmap = NULL;
 
   if (!source.valid() || target_size.cx <= 0 || target_size.cy <= 0)
@@ -679,11 +687,14 @@ static bool createBitmapFromSource(
     return false;
   }
 
-  hr = copy_source->CopyPixels(
-    nullptr,
-    target_stride,
-    target_buffer_size,
-    static_cast<BYTE*>(bits));
+  {
+    video_performance::ScopedMeasure copy_measure(video_performance::Stage::WicCopyPixels);
+    hr = copy_source->CopyPixels(
+      nullptr,
+      target_stride,
+      target_buffer_size,
+      static_cast<BYTE*>(bits));
+  }
 
   if (FAILED(hr))
   {
@@ -807,16 +818,21 @@ static bool UpdateOverlayBitmap()
   blend.SourceConstantAlpha = g_alpha;
   blend.AlphaFormat = AC_SRC_ALPHA;
 
-  const BOOL updated = UpdateLayeredWindow(
-    g_overlay,
-    screen_dc,
-    &destination,
-    &size,
-    memory_dc,
-    &source,
-    0,
-    &blend,
-    ULW_ALPHA);
+  BOOL updated = FALSE;
+  {
+    video_performance::ScopedMeasure measure(
+      video_performance::Stage::UpdateLayeredWindow);
+    updated = UpdateLayeredWindow(
+      g_overlay,
+      screen_dc,
+      &destination,
+      &size,
+      memory_dc,
+      &source,
+      0,
+      &blend,
+      ULW_ALPHA);
+  }
 
   SelectObject(memory_dc, old_bitmap);
   DeleteDC(memory_dc);
@@ -830,8 +846,13 @@ static bool SyncOverlay()
   if (!g_overlay || !g_anchor || !IsWindow(g_overlay) || !IsWindow(g_anchor))
     return false;
 
+  if (!g_bitmap && g_overlay_mode == OverlayMode::Png)
+    return true; // No decoded video frame has arrived yet.
+
   if (g_bitmap)
   {
+    bool bitmap_changed = false;
+
     if (g_overlay_mode == OverlayMode::Png &&
         g_size_mode == OverlaySizeMode::Fit &&
         g_png_source.valid())
@@ -861,13 +882,51 @@ static bool SyncOverlay()
             return false;
 
           replaceBitmap(bitmap, target_size);
+          bitmap_changed = true;
         }
 
         g_last_client_size = client_size;
       }
     }
 
-    return UpdateOverlayBitmap();
+    POINT destination {};
+    if (!calculateOverlayPosition(g_bitmap_size, destination))
+      return false;
+
+    RECT current_rect {};
+    if (!GetWindowRect(g_overlay, &current_rect))
+      return false;
+
+    const int current_width = current_rect.right - current_rect.left;
+    const int current_height = current_rect.bottom - current_rect.top;
+
+    // A new bitmap or a changed window size requires a layered update.
+    // New video frames use UpdateOverlayBitmap() directly in FvideoPump().
+    if (bitmap_changed ||
+        current_width != g_bitmap_size.cx ||
+        current_height != g_bitmap_size.cy)
+    {
+      return UpdateOverlayBitmap();
+    }
+
+    // Neither the pixels nor the window position have changed.
+    if (current_rect.left == destination.x &&
+        current_rect.top == destination.y)
+    {
+      return true;
+    }
+
+    // Moving an existing layered window does not require re-uploading pixels.
+    // Do not change Z-order or accidentally show a hidden overlay.
+    return SetWindowPos(
+      g_overlay,
+      nullptr,
+      destination.x,
+      destination.y,
+      0,
+      0,
+      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+      SWP_NOOWNERZORDER) != FALSE;
   }
 
   SIZE size = { g_width, g_height };
@@ -959,6 +1018,10 @@ static emacs_value Fshow(
   (void)nargs;
   (void)data;
 
+  g_gpu.shutdown();
+  g_playback.stop(); // Solid mode replaces video playback.
+  video_performance::Meter::stop();
+
   const int64_t anchor_value = getInteger(env, args[0]);
   const int64_t owner_value  = getInteger(env, args[1]);
   const int64_t width_value  = getInteger(env, args[2]);
@@ -1004,13 +1067,18 @@ static emacs_value Fshow(
 /*
  * PNG画像を表示する
  */
-static emacs_value FshowFile(
+static emacs_value FshowImageFile(
   emacs_env *env,
   ptrdiff_t nargs,
   emacs_value *args,
-  void *data) noexcept
+  void *data,
+  bool video) noexcept
 {
   (void)data;
+
+  g_gpu.shutdown();
+  g_playback.stop(); // PNG or first-frame preview replaces playback.
+  video_performance::Meter::stop();
 
   const int64_t anchor_value = getInteger(env, args[0]);
   g_anchor = (HWND)(uintptr_t)anchor_value;
@@ -1081,8 +1149,33 @@ static emacs_value FshowFile(
   }
 
   PngSource decoded_source;
-  if (!decodePngSource(path.c_str(), decoded_source))
+  if (video)
+  {
+    // The player owns Media Foundation and the Source Reader.
+    // In this first-frame preview it lives only for this function call.
+    VideoPlayer player;
+    if (!player.open(path))
+    {
+      return Qnil(env);
+    }
+
+    VideoFrame frame;
+   if (player.readNextFrame(frame) != VideoReadResult::Frame)
+   {
+     return Qnil(env);
+   }
+   
+    // The bitmap-based overlay owns a COPY/MOVE of the decoded pixels.
+    // Therefore VideoPlayer can close before UpdateLayeredWindow runs.    
+    decoded_source.pixels = std::move(frame.pixels);
+    decoded_source.width = frame.width;
+    decoded_source.height = frame.height;
+    decoded_source.stride = frame.stride;
+  }
+  else if (!decodePngSource(path.c_str(), decoded_source))
+  {
     return Qnil(env);
+  }
 
   SIZE target_size {};
   SIZE client_size {};
@@ -1154,6 +1247,335 @@ static emacs_value FshowFile(
   return Qt(env);
 }
 
+// First-frame preview shares the PNG layered-window path.  Full video
+// playback will use a dedicated renderer in a later step.
+static emacs_value FshowFile(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  return FshowImageFile(env, nargs, args, data, false);
+}
+
+static emacs_value FshowVideoFirstFrame(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  return FshowImageFile(env, nargs, args, data, true);
+}
+
+// Start continuous decode. Only the Emacs thread creates/owns the HWND.
+// The worker inside PlaybackController never touches Win32 drawing or Emacs.
+static emacs_value FvideoPlay(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)data;
+
+  const HWND anchor = (HWND)(uintptr_t)getInteger(env, args[0]);
+  if (!IsWindow(anchor))
+    return Qnil(env);
+
+  std::wstring path;
+  if (!EmacsStringToWide(env, args[1], path) || path.empty())
+    return Qnil(env);
+
+  // The first 9 arguments have the same meaning as show-file.
+  double scale = nargs >= 3 ? getFloat(env, args[2]) : 1.0;
+  const OverlayPosition position = nargs >= 4
+    ? decodePosition(getInteger(env, args[3])) : OverlayPosition::BottomRight;
+  const int margin_x = nargs >= 5 ? static_cast<int>(getInteger(env, args[4])) : 24;
+  const int margin_y = nargs >= 6 ? static_cast<int>(getInteger(env, args[5])) : 24;
+  const BYTE alpha = nargs >= 7 ? clampAlpha(getInteger(env, args[6])) : 255;
+  const OverlaySizeMode size_mode = nargs >= 8
+    ? decodeSizeMode(getInteger(env, args[7])) : OverlaySizeMode::Fixed;
+  const double ratio = nargs >= 9 ? getFloat(env, args[8]) : 0.35;
+  const bool loop = nargs >= 10 && getInteger(env, args[9]) != 0;
+  const bool use_gpu = nargs >= 11 && getInteger(env, args[10]) != 0;
+  const int gpu_adapter = nargs >= 12
+    ? static_cast<int>(getInteger(env, args[11])) : 0;
+  const bool audio_enabled = nargs >= 13 && getInteger(env, args[12]) != 0;
+  const int64_t audio_volume = nargs >= 14
+    ? getInteger(env, args[13]) : 100;
+  const bool audio_muted = nargs >= 15 && getInteger(env, args[14]) != 0;
+  if (audio_volume < 0 || audio_volume > 100)
+    return Qnil(env);
+
+  if (size_mode == OverlaySizeMode::Fixed &&
+      (scale <= 0.0 || !std::isfinite(scale)))
+    return Qnil(env);
+  if (size_mode == OverlaySizeMode::Fit &&
+      (ratio <= 0.0 || ratio > 1.0 || !std::isfinite(ratio)))
+    return Qnil(env);
+
+  g_playback.stop();
+  video_performance::Meter::stop();
+  g_gpu.shutdown();
+  g_anchor = anchor;
+  g_owner = GetAncestor(g_anchor, GA_ROOT);
+  if (!IsWindow(g_owner))
+    g_owner = g_anchor;
+
+  if (use_gpu)
+  {
+    GpuOverlaySettings settings;
+    settings.anchor = g_anchor;
+    settings.owner = g_owner;
+    settings.file = std::move(path);
+    settings.adapter_index = gpu_adapter;
+    settings.position = static_cast<int>(position);
+    settings.margin_x = margin_x;
+    settings.margin_y = margin_y;
+    settings.alpha = alpha;
+    settings.size_mode = static_cast<int>(size_mode);
+    settings.scale = scale;
+    settings.frame_ratio = ratio;
+    settings.loop = loop;
+    settings.audio_enabled = audio_enabled;
+    settings.audio_volume = static_cast<int>(audio_volume);
+    settings.audio_muted = audio_muted;
+    if (g_overlay && IsWindow(g_overlay))
+      ShowWindow(g_overlay, SW_HIDE);
+    deleteBitmap();
+    clearPngSource();
+    return g_gpu.start(settings) ? Qt(env) : Qnil(env);
+  }
+
+  if (!ensureOverlayWindow(OverlayMode::Png))
+    return Qnil(env);
+
+  g_position = position;
+  g_margin_x = margin_x;
+  g_margin_y = margin_y;
+  g_alpha = alpha;
+  g_size_mode = size_mode;
+  g_scale = scale;
+  g_frame_ratio = ratio;
+
+  // Wait for the first decoded frame before showing the overlay.
+  ShowWindow(g_overlay, SW_HIDE);
+  deleteBitmap();
+  clearPngSource();
+
+  video_performance::Meter::start();
+  if (!g_playback.play(path, loop))
+  {
+    video_performance::Meter::stop();
+    return Qnil(env);
+  }
+  return Qt(env);
+}
+
+static emacs_value FvideoStop(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+  if (g_gpu.active())
+    g_gpu.stop(); // Keep the last DComp frame alive on the GPU worker.
+  else
+    g_playback.stop(); // Keep the last CPU bitmap visible.
+  video_performance::Meter::stop();
+  return Qt(env);
+}
+
+// This function MUST be called by the Emacs/main HWND-owning thread.
+// Moving a frame out of the worker's mailbox does not copy its pixels.
+static emacs_value FvideoPump(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+
+  if (g_gpu.active())
+    return Qnil(env);
+  video_performance::ScopedMeasure tick_measure(video_performance::Stage::PumpTick);
+  VideoFrame frame;
+  if (!g_playback.takeLatestFrame(frame))
+    return Qnil(env);
+  video_performance::ScopedThreadCpu cpu_measure(
+    video_performance::CpuRole::FramePresentation);
+  video_performance::ScopedMeasure pump_measure(video_performance::Stage::VideoPump);
+  if (!IsWindow(g_overlay) || !IsWindow(g_anchor))
+    return env->intern(env, "render-error");
+
+  PngSource source;
+  source.pixels = std::move(frame.pixels);
+  source.width = frame.width;
+  source.height = frame.height;
+  source.stride = frame.stride;
+
+  SIZE target_size {};
+  SIZE client_size {};
+  if (g_size_mode == OverlaySizeMode::Fixed)
+  {
+    if (!calculateFixedBitmapSize(source, g_scale, target_size))
+      return env->intern(env, "render-error");
+  }
+  else
+  {
+    if (!getAnchorClientSize(client_size) ||
+        !calculateFitBitmapSize(source, client_size, g_frame_ratio, target_size))
+      return env->intern(env, "render-error");
+  }
+
+  HBITMAP bitmap = NULL;
+  if (!createBitmapFromSource(source, target_size, bitmap))
+    return env->intern(env, "render-error");
+
+  g_png_source = std::move(source); // Keep source pixels for fit-resize.
+  replaceBitmap(bitmap, target_size);
+  g_last_client_size = client_size;
+
+  if (!UpdateOverlayBitmap())
+    return env->intern(env, "render-error");
+  if (!IsWindowVisible(g_overlay))
+    ShowWindow(g_overlay, SW_SHOWNA);
+  video_performance::Meter::presentedFrame(
+    static_cast<UINT>(target_size.cx), static_cast<UINT>(target_size.cy));
+  return Qt(env);
+}
+
+static emacs_value FvideoStatus(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+  if (g_gpu.active())
+  {
+    switch (g_gpu.state())
+    {
+    case GpuOverlayState::Starting: return env->intern(env, "starting");
+    case GpuOverlayState::Playing: return env->intern(env, "playing");
+    case GpuOverlayState::Finished: return env->intern(env, "finished");
+    case GpuOverlayState::Error: return env->intern(env, "error");
+    case GpuOverlayState::Stopped:
+    default: return env->intern(env, "stopped");
+    }
+  }
+  switch (g_playback.state())
+  {
+  case PlaybackState::Starting:  return env->intern(env, "starting");
+  case PlaybackState::Playing:   return env->intern(env, "playing");
+  case PlaybackState::Finished:  return env->intern(env, "finished");
+  case PlaybackState::Error:     return env->intern(env, "error");
+  case PlaybackState::Stopped:
+  default:                       return env->intern(env, "stopped");
+  }
+}
+
+static emacs_value FvideoLastError(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+  const std::string message = g_gpu.active()
+    ? g_gpu.lastError() : g_playback.lastError();
+  return env->make_string(env, message.c_str(),
+                          static_cast<ptrdiff_t>(message.size()));
+}
+
+// ((STAGE COUNT AVERAGE-MS MAXIMUM-MS TOTAL-MS) ...).
+// Snapshot is read-only: results remain available after video-stop.
+static emacs_value FvideoPerformance(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+
+  struct RowDefinition
+  {
+    const char* name;
+    video_performance::Stage stage;
+  };
+  constexpr std::array rows = {
+    RowDefinition{"pump-tick", video_performance::Stage::PumpTick},
+    RowDefinition{"video-pump", video_performance::Stage::VideoPump},
+    RowDefinition{"mf-read-sample", video_performance::Stage::ReadSample},
+    RowDefinition{"sample-convert", video_performance::Stage::ConvertSample},
+    RowDefinition{"rgb32-copy", video_performance::Stage::Rgb32Copy},
+    RowDefinition{"bitmap-build", video_performance::Stage::BitmapBuild},
+    RowDefinition{"wic-copy-pixels", video_performance::Stage::WicCopyPixels},
+    RowDefinition{"update-layered-window", video_performance::Stage::UpdateLayeredWindow}
+  };
+
+  std::array<emacs_value, rows.size()> result{};
+  const emacs_value list_function = env->intern(env, "list");
+  for (std::size_t i = 0; i < rows.size(); ++i)
+  {
+    const auto sample = video_performance::Meter::snapshot(rows[i].stage);
+    emacs_value columns[] = {
+      env->intern(env, rows[i].name),
+      env->make_integer(env, static_cast<int64_t>(sample.count)),
+      env->make_float(env, sample.average_ms),
+      env->make_float(env, sample.maximum_ms),
+      env->make_float(env, sample.total_ms)
+    };
+    result[i] = env->funcall(env, list_function, 5, columns);
+  }
+  return env->funcall(env, list_function,
+                      static_cast<ptrdiff_t>(result.size()), result.data());
+}
+
+// ((KEY . VALUE) ...).  Query after video-stop for a stable snapshot.
+static emacs_value FvideoDiagnostics(
+  emacs_env* env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+
+  const auto stats = video_performance::Meter::diagnostics();
+  const emacs_value cons_function = env->intern(env, "cons");
+  const emacs_value list_function = env->intern(env, "list");
+
+  const auto integer_pair = [&](const char* name, std::uint64_t value) {
+    emacs_value values[] = {
+      env->intern(env, name), env->make_integer(env, static_cast<int64_t>(value))
+    };
+    return env->funcall(env, cons_function, 2, values);
+  };
+  const auto float_pair = [&](const char* name, double value) {
+    emacs_value values[] = {env->intern(env, name), env->make_float(env, value)};
+    return env->funcall(env, cons_function, 2, values);
+  };
+  const auto size_pair = [&](const char* name, UINT width, UINT height) {
+    emacs_value dims[] = {
+      env->make_integer(env, width), env->make_integer(env, height)
+    };
+    const emacs_value size = env->funcall(env, list_function, 2, dims);
+    emacs_value values[] = {env->intern(env, name), size};
+    return env->funcall(env, cons_function, 2, values);
+  };
+
+  emacs_value rows[] = {
+    size_pair("decoded-size", stats.decoded_width, stats.decoded_height),
+    size_pair("presented-size", stats.presented_width, stats.presented_height),
+    integer_pair("decoded-frames", stats.decoded_frames),
+    integer_pair("queued-frames", stats.queued_frames),
+    integer_pair("overwritten-frames", stats.overwritten_frames),
+    integer_pair("consumed-frames", stats.consumed_frames),
+    integer_pair("discarded-at-stop", stats.discarded_at_stop),
+    integer_pair("presented-frames", stats.presented_frames),
+    integer_pair("worker-cpu-samples", stats.worker_cpu.samples),
+    float_pair("worker-cpu-user-ms", stats.worker_cpu.user_ms),
+    float_pair("worker-cpu-kernel-ms", stats.worker_cpu.kernel_ms),
+    float_pair("worker-cpu-total-ms", stats.worker_cpu.total_ms),
+    integer_pair("presentation-cpu-samples", stats.presentation_cpu.samples),
+    float_pair("presentation-cpu-user-ms", stats.presentation_cpu.user_ms),
+    float_pair("presentation-cpu-kernel-ms", stats.presentation_cpu.kernel_ms),
+    float_pair("presentation-cpu-total-ms", stats.presentation_cpu.total_ms),
+    integer_pair("process-cpu-available", stats.process_cpu_available ? 1 : 0),
+    float_pair("process-cpu-user-ms", stats.process_user_ms),
+    float_pair("process-cpu-kernel-ms", stats.process_kernel_ms),
+    float_pair("process-cpu-total-ms", stats.process_total_ms),
+    float_pair("elapsed-ms", stats.elapsed_ms)
+  };
+  return env->funcall(env, list_function,
+                      static_cast<ptrdiff_t>(std::size(rows)), rows);
+}
+
 static emacs_value Fsync(
   emacs_env *env,
   ptrdiff_t nargs,
@@ -1164,7 +1586,63 @@ static emacs_value Fsync(
   (void)args;
   (void)data;
 
+  if (g_gpu.active())
+    return g_gpu.sync() ? Qt(env) : Qnil(env);
   return SyncOverlay() ? Qt(env) : Qnil(env);
+}
+
+static emacs_value FgpuSetOpacity(
+  emacs_env *env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)data;
+  // Validate before narrowing: direct dynamic-module calls should not
+  // wrap an out-of-range 64-bit value into a seemingly valid opacity.
+  const int64_t alpha_value = getInteger(env, args[0]);
+  if (alpha_value < 0 || alpha_value > 255)
+    return Qnil(env);
+  return g_gpu.setOpacity(static_cast<int>(alpha_value)) ? Qt(env) : Qnil(env);
+}
+
+static emacs_value FgpuSetAudioVolume(
+    emacs_env *env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)data;
+  const int64_t volume = getInteger(env, args[0]);
+  if (volume < 0 || volume > 100) return Qnil(env);
+  return g_gpu.setAudioVolume(static_cast<int>(volume)) ? Qt(env) : Qnil(env);
+}
+
+static emacs_value FgpuSetAudioMuted(
+    emacs_env *env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)data;
+  return g_gpu.setAudioMuted(env->is_not_nil(env, args[0]))
+      ? Qt(env) : Qnil(env);
+}
+
+static emacs_value FgpuAudioStatus(
+    emacs_env *env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+  static const char* states[] = {"off", "starting", "ready", "playing",
+                                 "finished", "no-stream", "error"};
+  const int state = g_gpu.audioState();
+  return env->intern(env, states[(state >= 0 && state < 7) ? state : 6]);
+}
+
+static emacs_value FgpuAudioLastError(
+    emacs_env *env, ptrdiff_t nargs, emacs_value* args, void* data) noexcept
+{
+  (void)nargs;
+  (void)args;
+  (void)data;
+  const std::string error = g_gpu.audioLastError();
+  return env->make_string(env, error.c_str(), error.size());
 }
 
 static emacs_value Fhide(
@@ -1177,13 +1655,18 @@ static emacs_value Fhide(
   (void)args;
   (void)data;
 
+  const bool had_gpu = g_gpu.active();
+  g_gpu.shutdown();
+  g_playback.stop();
+  video_performance::Meter::stop();
+
   if (g_overlay && IsWindow(g_overlay))
   {
     ShowWindow(g_overlay, SW_HIDE);
     return Qt(env);
   }
 
-  return Qnil(env);
+  return had_gpu ? Qt(env) : Qnil(env);
 }
 
 static emacs_value Fdestroy(
@@ -1195,6 +1678,10 @@ static emacs_value Fdestroy(
   (void)nargs;
   (void)args;
   (void)data;
+
+  g_gpu.shutdown();
+  g_playback.stop();
+  video_performance::Meter::stop();
 
   if (g_overlay && IsWindow(g_overlay))
   {
@@ -1248,6 +1735,50 @@ extern "C" int emacs_module_init(struct emacs_runtime *runtime) noexcept
     "frame-overlay-module-show-file",
     MakeFunction(env, 2, 9, FshowFile,
                  "Show PNG FILE on HWND. Optional SCALE, POSITION, MARGIN-X, MARGIN-Y, ALPHA, SIZE-MODE and FRAME-RATIO configure the image."));
+
+  BindFunction(
+    env,
+    "frame-overlay-module-video-first-frame",
+    MakeFunction(env, 2, 9, FshowVideoFirstFrame,
+                 "Decode and show the first video frame using Media Foundation."));
+
+  BindFunction(env, "frame-overlay-module-video-play",
+               MakeFunction(env, 2, 15, FvideoPlay,
+                            "Start video decoding on a worker thread."));
+  BindFunction(env, "frame-overlay-module-gpu-set-opacity",
+               MakeFunction(env, 1, 1, FgpuSetOpacity,
+                            "Change GPU video opacity (alpha 0..255)."));
+  BindFunction(env, "frame-overlay-module-gpu-set-volume",
+               MakeFunction(env, 1, 1, FgpuSetAudioVolume,
+                            "Set GPU audio volume (0..100)."));
+  BindFunction(env, "frame-overlay-module-gpu-set-muted",
+               MakeFunction(env, 1, 1, FgpuSetAudioMuted,
+                            "Mute/unmute GPU audio."));
+  BindFunction(env, "frame-overlay-module-gpu-audio-status",
+               MakeFunction(env, 0, 0, FgpuAudioStatus,
+                            "Return GPU audio state."));
+  BindFunction(env, "frame-overlay-module-gpu-audio-last-error",
+               MakeFunction(env, 0, 0, FgpuAudioLastError,
+                            "Return last WASAPI audio error."));
+  BindFunction(env, "frame-overlay-module-video-stop",
+               MakeFunction(env, 0, 0, FvideoStop,
+                            "Stop playback; keep last video image."));
+  BindFunction(env, "frame-overlay-module-video-pump",
+               MakeFunction(env, 0, 0, FvideoPump,
+                            "Present the latest video frame on the Emacs thread."));
+  BindFunction(env, "frame-overlay-module-video-status",
+               MakeFunction(env, 0, 0, FvideoStatus,
+                            "Return playback state as a symbol."));
+  BindFunction(env, "frame-overlay-module-video-last-error",
+               MakeFunction(env, 0, 0, FvideoLastError,
+                            "Return the last decode error as a string."));
+  BindFunction(env, "frame-overlay-module-video-performance",
+               MakeFunction(env, 0, 0, FvideoPerformance,
+                            "Return decoded-video timing rows (stage count avg max total ms)."));
+
+  BindFunction(env, "frame-overlay-module-video-diagnostics",
+               MakeFunction(env, 0, 0, FvideoDiagnostics,
+                            "Return video sizes, frame losses and thread CPU time."));
 
   BindFunction(
     env,
