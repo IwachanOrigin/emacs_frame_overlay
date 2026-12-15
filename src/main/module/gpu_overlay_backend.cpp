@@ -995,17 +995,52 @@ bool synchronizeGpuWindow(HWND window, const GpuOverlaySettings& settings,
   RECT current{};
   if (!GetWindowRect(window, &current))
     return false;
-  if (current.left == x && current.top == y &&
+  const bool visible = IsWindowVisible(window) != FALSE;
+  if (visible && current.left == x && current.top == y &&
       current.right - current.left == width &&
       current.bottom - current.top == height)
-  {
-    if (!IsWindowVisible(window))
-      ShowWindow(window, SW_SHOWNOACTIVATE);
     return true;
+
+  UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+  HWND insert_after = nullptr;
+  if (visible)
+  {
+    // Geometry changes must not raise the overlay above other applications.
+    flags |= SWP_NOZORDER;
+  }
+  else
+  {
+    // Each new video creates a hidden popup. Place it immediately above
+    // its owner, not at the top of the desktop's normal window group.
+    const bool owner_topmost =
+        (GetWindowLongPtrW(settings.owner, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    const bool overlay_topmost =
+        (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    HWND previous = GetWindow(settings.owner, GW_HWNDPREV);
+    if (previous == window && owner_topmost == overlay_topmost)
+    {
+      flags |= SWP_NOZORDER;
+    }
+    else
+    {
+      if (previous == window)
+        previous = GetWindow(window, GW_HWNDPREV);
+
+      // Inserting after a topmost window would make this popup topmost.
+      // At the boundary of the two Z-order groups, use the group head.
+      if (!previous || (!owner_topmost &&
+          (GetWindowLongPtrW(previous, GWL_EXSTYLE) & WS_EX_TOPMOST)))
+      {
+        insert_after = owner_topmost ? HWND_TOPMOST :
+            (overlay_topmost ? HWND_NOTOPMOST : HWND_TOP);
+      }
+      else
+        insert_after = previous;
+    }
   }
 
-  return SetWindowPos(window, HWND_TOP, x, y, width, height,
-      SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW) != FALSE;
+  return SetWindowPos(window, insert_after, x, y, width, height,
+      flags) != FALSE;
 }
 
 } // namespace
